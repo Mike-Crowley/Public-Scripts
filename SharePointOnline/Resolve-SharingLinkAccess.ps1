@@ -1,1563 +1,693 @@
 #Requires -Version 5.1
-#Requires -Modules Microsoft.Graph.Authentication
+#Requires -Modules @{ ModuleName = 'Microsoft.Graph.Authentication'; ModuleVersion = '2.0.0' }
 
 <#
 .SYNOPSIS
-    Resolves a SharePoint/OneDrive sharing link to the item it points at and reports
-    every principal who can reach it, without accepting the share.
-
+    Resolves a SharePoint or OneDrive sharing link to the item behind it and reports who can
+    reach that item, without opening the link.
 .DESCRIPTION
-    Answers the question an admin gets during a data-incident review: "someone sent me
-    this link, who has access to it?"
+    Someone forwards a sharing link and asks who can open it. Opening the link in a browser
+    uses the link, and an investigator should not become one of the people who used it. This
+    script asks Microsoft Graph instead. GET /shares/{encoded URL} returns the item and the
+    link's own permission. Graph redeems a link only when the request carries a Prefer header,
+    and this script never sends one.
 
-    Clicking a sharing link starts the redemption flow and can add the investigator to
-    the item's ACL, contaminating the very thing being investigated. This script resolves
-    the link through the Microsoft Graph /shares endpoint instead, which only redeems when
-    an explicit Prefer header is sent, and by default none is sent at all.
+    For the item it reads the permission list and writes one row per principal:
 
-    The trade-off is real and worth stating: without redeeming, a caller who has no
-    existing access to the item gets a 403 rather than an answer. The routes that resolve
-    that without touching the ACL are an app-only certificate sign-in, which is treated as
-    an owner, or the item's plain path URL, which needs no token. -RedeemIfNecessary is
-    available as a last resort and is recorded in the report when used.
+      - Direct grants and sharing links, with the people named on each link. The link that was
+        submitted is marked.
+      - "Anyone" links, organization-wide links, Everyone except external users, guests and
+        groups, each with a risk label that follows how wide the audience is. An expired link
+        is listed as expired, because it no longer works.
+      - Whether a permission is set on the item or inherited, and the folder it comes from.
+      - The members of Entra groups, with -ExpandGroups.
+      - Permissions set separately on the items inside a folder, with -IncludeChildren.
 
-    From the resolved item it reports:
-      - Direct grants (grantedToV2) and sharing-link grants (grantedToIdentitiesV2).
-        Reading only the singular property is the most common bug in hand-rolled versions
-        of this: the invitees on a "specific people" link live in the PLURAL collection,
-        so they silently render blank - exactly the population an investigation needs.
-      - Decoded SharePoint claim login names, so 'c:0o.c|federateddirectoryclaimprovider|<guid>'
-        reads as "Microsoft 365 group" rather than an opaque string.
-      - Expanded Entra group membership, so a "Can edit" row that is really a 400-person
-        group is reported as 400 people (-ExpandGroups).
-      - Anonymous ("Anyone"), organization-wide, and guest access called out by risk.
-      - An inherited-vs-unique inference by walking ancestors, because SharePoint document
-        libraries do not return the inheritedFrom property that Graph documents elsewhere.
-      - Optional unified audit log pivot: who created the link, who was added to it, and
-        who actually redeemed or used it (-IncludeAuditLog).
+    It prints a table, writes an HTML report and a CSV, and returns the rows as objects.
 
-    READ-ONLY: GETs only, plus the Search-UnifiedAuditLog read cmdlet when -IncludeAuditLog
-    is used. Nothing is created, changed, deleted, or redeemed.
+    Use an app registration to investigate content you do not own. An app that holds the
+    Sites.Read.All application permission and signs in with a certificate (-ClientId and
+    -CertificateThumbprint) resolves any link in the tenant and gets the item's complete
+    permission list. Without -ClientId the script signs in as you, which is enough for content
+    you own. For other content Graph may refuse the request (an admin role by itself does not
+    give access to content), and Microsoft documents that a caller who is not an owner receives
+    only the sharing permissions that apply to them. The script warns when it cannot confirm
+    that the list is complete.
 
+    Limits:
+      - Graph does not list the members of a SharePoint group (a site's Owners, Members and
+        Visitors), so each of those stays one row.
+      - Permissions say who can open the item, not who did. That is a question for the audit log.
+      - The script signs in to the global Graph endpoint, so GCC High, DoD and 21Vianet tenants
+        are not supported.
+      - Naming an application, and telling a directory role from a security group, needs a
+        session that can read the directory. Without one those rows show what SharePoint returned.
 .PARAMETER Url
-    One or more sharing URLs (the https://tenant.sharepoint.com/:f:/s/... form) or plain
-    item URLs (the https://tenant.sharepoint.com/sites/team/Shared%20Documents/... form).
-    Accepts pipeline input. Sharing URLs resolve through /shares; plain URLs fall back to
-    a site/drive/path walk if /shares declines them.
-
+    One or more sharing links, or addresses of files or folders as the browser shows them.
+    Accepts pipeline input.
 .PARAMETER TenantId
-    Usually unnecessary. The tenant is derived from the link host by default:
-    contoso.sharepoint.com maps to contoso.onmicrosoft.com, and Connect-MgGraph -TenantId
-    accepts any verified domain of a tenant, so that value is passed straight through and
-    Graph validates it. Pinning matters most for consultants holding guest access elsewhere,
-    where an unpinned sign-in can authenticate against the wrong directory and return a bare
-    404 that reads like a deleted link.
-
-    Supply this only to override the derivation, or when it fails because the tenant uses a
-    vanity SharePoint domain. An explicit value always wins and is not second-guessed: a
-    tenant's vanity domain and its onmicrosoft domain are different strings for the same
-    tenant, and nothing available locally tells that apart from a real mismatch. Accepts a
-    GUID or any verified domain, though -IncludeAuditLog additionally needs a domain
-    because Connect-ExchangeOnline -Organization rejects GUIDs.
-
+    The tenant to sign in to, as its id or a verified domain. Normally left out: the script
+    derives it from the URL's host (contoso.sharepoint.com and contoso-my.sharepoint.com give
+    contoso.onmicrosoft.com). The sign-in is pinned to that tenant and scoped to this
+    PowerShell process.
 .PARAMETER ClientId
-    Entra application (client) id for app-only certificate sign-in. Use with
-    -CertificateThumbprint and -TenantId. Preferred for incident work: an application
-    identity is treated as an owner by the permissions endpoint, so it sees the COMPLETE
-    ACL, and it never appears in the ACL itself. See the -Scopes notes below.
-
+    Application (client) id of an app registration that holds the Sites.Read.All application
+    permission. Use it with -CertificateThumbprint. Directory.Read.All on the same app lets the
+    report name applications and directory roles, and is what -ExpandGroups was tested with.
 .PARAMETER CertificateThumbprint
-    Thumbprint of the certificate registered on the app in -ClientId. The certificate must
-    be in the current user's or machine's certificate store.
-    https://learn.microsoft.com/en-us/entra/identity-platform/howto-create-self-signed-certificate
-
-.PARAMETER Scopes
-    Override the delegated scopes requested. The default set is read-only. Microsoft
-    documents /shares as requiring Files.ReadWrite (delegated) or Files.ReadWrite.All /
-    Sites.ReadWrite.All (application), which reads as a documentation artifact of the
-    redemption capability rather than a real write requirement: read-only scopes work in
-    practice. If /shares returns 403, rerun with -Scopes to add the documented write scope,
-    or pass the translated plain item URL instead, which uses a different path entirely.
-
-.PARAMETER Environment
-    Graph national cloud. Also derived from the link host by default and rarely needs
-    supplying: .sharepoint.com is Global (which covers commercial and GCC), .sharepoint.us
-    is GCC High, .sharepoint-mil.us is DoD, and .sharepoint.cn is 21Vianet China. An
-    explicit value always wins. Note that -IncludeAuditLog works in every cloud because it
-    uses Search-UnifiedAuditLog; the Graph audit search API alternative is Global-only.
-
-.PARAMETER MaxAncestorDepth
-    How many parent levels to walk when inferring inherited permissions. Default 10, which
-    reaches the library root of all but the most deeply nested folder structures.
-
+    Thumbprint of that app's certificate, installed in Cert:\CurrentUser\My.
+.PARAMETER UserPrincipalName
+    Pre-fills the account on the interactive sign-in. A hint, not a lock. Not used with -ClientId.
 .PARAMETER ExpandGroups
-    Expand Entra ID (security and Microsoft 365) groups found in the ACL to their
-    transitive members. SharePoint groups cannot be expanded through Graph; those rows
-    carry a direct link to the site's group membership page instead.
-
+    List the people in each Entra group that has access: its transitive members, or its owners
+    when the grant is to a Microsoft 365 group's owners. A directory role is not expanded. When
+    signing in as a user, this adds GroupMember.Read.All and User.Read.All to the Sites.Read.All
+    and Files.Read.All the script always asks for.
 .PARAMETER MaxGroupMembers
-    Cap on members listed per expanded group. Default 200. Truncation is reported.
-
+    Most members to list per group. Default 200. A longer group is marked as cut short.
 .PARAMETER IncludeChildren
-    Also check the folder's children for permissions that differ from the folder itself,
-    which surfaces broken inheritance underneath the shared folder.
-
+    When the URL resolves to a folder, also report the permissions set on the items directly
+    inside it and not on the folder itself, such as a sharing link created for one file.
 .PARAMETER MaxChildren
-    Cap on children inspected when -IncludeChildren is used. Default 50.
-
-.PARAMETER SkipInheritanceCheck
-    Skip the ancestor walk. The walk costs one permissions call per ancestor level and is
-    what distinguishes "this folder was shared" from "this folder inherited a share made
-    higher up", which is usually the actual finding.
-
-.PARAMETER IncludeAuditLog
-    Pivot into the unified audit log for the resolved item: link creation, invitees,
-    redemptions, and revocations. Requires the ExchangeOnlineManagement module and the
-    View-Only Audit Logs role. This is the only way to answer "who actually opened it",
-    which permissions alone cannot answer.
-
-.PARAMETER AuditDays
-    Audit log lookback in days. Default 180. Retention is 180 days on E3 and 365 on E5.
-
-.PARAMETER IncludeFileAccess
-    Add FileAccessed / FileDownloaded / FilePreviewed events to the audit pivot. Noisy on
-    busy items, but it is the record of who actually read the content.
-
-.PARAMETER RedeemIfNecessary
-    Send Prefer: redeemSharingLinkIfNecessary when resolving the link. Off by default.
-
-    Without it, a bare GET on /shares grants nothing, which is the point. The cost is that a
-    caller with no existing access to the item gets a 403, and that is exactly the position
-    of an investigator who deliberately did not accept the share. Microsoft documents this
-    header as being for the case where "the intention is simply to peek at the link's
-    metadata", with access "only guaranteed to be granted for the duration of this request".
-
-    Read that hedge carefully: it promises the access is temporary, not that no permission
-    record is written. In a data-incident review, where the ACL is the evidence, prefer the
-    routes that cannot alter it at all: an app-only certificate sign-in (-ClientId and
-    -CertificateThumbprint) is treated as an owner and sees the complete ACL without ever
-    appearing in it, and a plain item path URL resolves without a token. Use this switch
-    when neither is available, and note that the report records that it was used.
-
-    The durable form, Prefer: redeemSharingLink, is equivalent to clicking the link in a
-    browser and is never sent by this script under any switch.
-
+    Most items to check inside the folder. Default 50.
 .PARAMETER GridView
-    Browse the results in Out-GridView, which gives sorting and filtering interactively and
-    is usually the fastest way to triage a large or batched result. Falls back to a wrapped
-    console table where Out-GridView is unavailable (any non-Windows host). When
-    -IncludeAuditLog also ran, the sharing timeline opens in a second grid.
-
+    Also open the rows in Out-GridView (Windows only).
 .PARAMETER OutputFolder
-    Defaults to Desktop\SharingLinkAccess.
-
+    Where the HTML report and the CSV go. Defaults to a SharingLinkAccess folder on the desktop.
 .PARAMETER NoOpen
     Do not open the HTML report when the run finishes.
-
 .EXAMPLE
-    .\Resolve-SharingLinkAccess.ps1 -Url 'https://contoso.sharepoint.com/:f:/s/team/Eq0ibm9uc1pJvLmeWUEZm_4B...'
+    .\Resolve-SharingLinkAccess.ps1 -Url 'https://contoso.sharepoint.com/:f:/s/Finance/EhR0cHM6Ly9leGFtcGxl' -ClientId 00001111-aaaa-2222-bbbb-3333cccc4444 -CertificateThumbprint 0123456789ABCDEF0123456789ABCDEF01234567
 
-    Resolves the link interactively, reports every principal with access, and writes an
-    HTML report plus CSV. The link is never redeemed, so the operator does not appear in
-    the results of their own investigation.
-
+    Resolves the link as the app and reports everyone who can reach the folder it points to.
 .EXAMPLE
-    .\Resolve-SharingLinkAccess.ps1 -Url $link -ClientId <app-guid> -CertificateThumbprint <thumbprint> -ExpandGroups -IncludeAuditLog
+    .\Resolve-SharingLinkAccess.ps1 'https://contoso-my.sharepoint.com/personal/adele_contoso_com/Documents/Budget' -UserPrincipalName adele@contoso.com -IncludeChildren -GridView
 
-    App-only run for a formal investigation: complete ACL (application identities are
-    treated as owners), groups flattened to named people, and the sharing timeline from
-    the audit log.
-
+    Signs in as the folder's owner, adds the permissions set on individual items in the folder,
+    and opens the rows in a grid.
 .EXAMPLE
-    Get-Content .\links.txt | .\Resolve-SharingLinkAccess.ps1 -ExpandGroups
+    Get-Content .\links.txt | .\Resolve-SharingLinkAccess.ps1 -ClientId $appId -CertificateThumbprint $thumbprint -ExpandGroups -NoOpen
 
-    Batch mode. One report covering every link.
-
-.INPUTS
-    System.String. Sharing URLs or item URLs, by property name or by value.
-
-.OUTPUTS
-    [pscustomobject] rows (one per principal per permission) to the pipeline, plus
-    Desktop\SharingLinkAccess\SharingLinkAccess_<item>_<yyyyMMdd_HHmmss>.{html,csv}
-
+    One report for several links, with Entra groups expanded to their members.
+.LINK
+    https://github.com/Mike-Crowley/Public-Scripts
+.LINK
+    https://learn.microsoft.com/graph/api/shares-get
+.LINK
+    https://learn.microsoft.com/graph/api/driveitem-list-permissions
 .NOTES
-    Author:  Mike Crowley
-    https://mikecrowley.us
-
-    Two Graph behaviours dominate the accuracy of any tool in this space:
-
-    1. Partial ACLs for non-owners. Per the driveItem permissions reference: "For the
-       owner of the item, all sharing permissions will be returned... For a non-owner
-       caller, only the sharing permissions that apply to the caller are returned."
-       A delegated run as a non-owner therefore returns a SHORT list with no error and no
-       warning. This script detects that case and banners it. App-only, site collection
-       admin, or the item owner are the only ways to see everything.
-
-    2. shareId and the link webUrl are "only returned for callers that are able to create
-       the sharing permission", so a low-privilege delegated run also loses the correlation
-       key the audit pivot uses.
-
-    Known platform limits this script works around or reports rather than hides:
-      - OneDrive for Business and SharePoint document libraries do not return inheritedFrom,
-        so inheritance here is INFERRED by comparing ancestor ACLs and is labelled as such.
-      - hasPassword is documented as OneDrive Personal only, so it is not trustworthy for
-        SharePoint links.
-      - Graph exposes SharePoint groups as an id plus login name and cannot enumerate their
-        members; only Entra groups can be expanded.
-      - "Specific people" access is physically stored in hidden SharePoint groups named
-        SharingLinks.{UniqueId}.{SharingLinkKind}.{ShareId}. Those are not visible in the
-        UI, which is why the browser "Manage access" pane and this report can disagree.
-
-    Alternatives considered, and why this exists:
-      - The SharePoint admin "Shared with external users" site usage report covers a whole
-        site and requires site admin rights on it, which an investigator often should not
-        take on the site under review.
-      - Data Access Governance reports rank sites by sharing volume and require SharePoint
-        Premium / Advanced Management licensing. They do not resolve a single link.
-      - Get-PnPFolderSharingLink and Get-PnPFileSharingLink wrap the same Graph endpoint but
-        start from a known server-relative path, not from a sharing link, and filter to link
-        permissions only.
-      - The legacy SharePoint REST GetSharingLinkData / GetFileByGuestUrl route is
-        unsupported for user-supplied links; Microsoft's guidance is the Graph shares API.
-
-    The tenant is derived from the link host by string mapping only. No tenant lookup is
-    performed here: Graph validates the domain at sign-in. If you want the tenant GUID,
-    region scope, or federation state for a domain, that is Get-EntraCredentialInfo.ps1 in
-    this repo, which already queries the unauthenticated OpenID configuration endpoint.
-
-.LINK
-    https://learn.microsoft.com/en-us/graph/api/shares-get
-
-.LINK
-    https://learn.microsoft.com/en-us/graph/api/driveitem-list-permissions
-
-.LINK
-    https://learn.microsoft.com/en-us/graph/api/resources/permission
-
-.LINK
-    https://learn.microsoft.com/en-us/purview/audit-log-sharing
+    Tested in December 2026 in a commercial tenant, with Microsoft.Graph.Authentication 2.42.0
+    on PowerShell 7.7 and 2.41.2 on Windows PowerShell 5.1, as an app and as a signed-in user.
+    Author: Mike Crowley, https://mikecrowley.us
 #>
-
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory, ValueFromPipeline, ValueFromPipelineByPropertyName, Position = 0)]
+    [Parameter(Mandatory, Position = 0, ValueFromPipeline, ValueFromPipelineByPropertyName)]
     [Alias('SharingUrl', 'SharingLink', 'WebUrl')]
     [string[]]$Url,
-
     [string]$TenantId,
-
     [string]$ClientId,
     [string]$CertificateThumbprint,
-
-    [string[]]$Scopes = @('Sites.Read.All', 'Files.Read.All', 'Group.Read.All', 'User.Read.All'),
-
-    [ValidateSet('Global', 'USGov', 'USGovDoD', 'China')]
-    [string]$Environment = 'Global',
-
+    [string]$UserPrincipalName,
     [switch]$ExpandGroups,
     [ValidateRange(1, 5000)][int]$MaxGroupMembers = 200,
-
     [switch]$IncludeChildren,
     [ValidateRange(1, 500)][int]$MaxChildren = 50,
-
-    [switch]$SkipInheritanceCheck,
-    [ValidateRange(1, 30)][int]$MaxAncestorDepth = 10,
-
-    [switch]$IncludeAuditLog,
-    [ValidateRange(1, 365)][int]$AuditDays = 180,
-    [switch]$IncludeFileAccess,
-
-    # Opt in to Prefer: redeemSharingLinkIfNecessary. Off by default; see .PARAMETER.
-    [switch]$RedeemIfNecessary,
-
     [switch]$GridView,
-
-    [string]$OutputFolder,
+    [string]$OutputFolder = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'SharingLinkAccess'),
     [switch]$NoOpen
 )
 
 begin {
     $ErrorActionPreference = 'Stop'
-    $CollectedUrls = [System.Collections.Generic.List[string]]::new()
+    $urlList = [System.Collections.Generic.List[string]]::new()
+    $riskRank = @{ Critical = 5; High = 4; Medium = 3; Low = 2; Info = 1 }
+    $personTypes = 'User', 'Guest', 'External (email code)'
+    $audienceTypes = 'Anyone', 'Organization', 'Everyone', 'Everyone except external users'
+    $groupCache = @{}
+    $directoryCache = @{}
 
-    # -----------------------------------------------------------------------
-    # Constants
-    # -----------------------------------------------------------------------
-    $graphBase = 'https://graph.microsoft.com'   # replaced after connect for national clouds
+    #region Helpers
+    function HtmlEnc { param($Value) [System.Net.WebUtility]::HtmlEncode("$Value") }
 
-    # Sharing-link path markers SharePoint uses between the host and the token:
-    # :f: folder, :w: Word, :x: Excel, :p: PowerPoint, :b: PDF/other binary, :o: OneNote,
-    # :v: video, :i: image, :t: text, :u: generic, :l: list, :g: page. Matching the shape
-    # rather than the letter keeps new markers working.
-    $SharingUrlPattern = '/:[A-Za-z]:/[A-Za-z]/'
-
-    # SharePoint sharing operations, per the Purview sharing-audit schema.
-    $SharingOperations = @(
-        'SharingSet', 'SharingRevoked', 'SharingInvitationCreated', 'SharingInvitationAccepted',
-        'SharingInvitationBlocked', 'SharingInvitationRevoked',
-        'SecureLinkCreated', 'SecureLinkUsed', 'SecureLinkUpdated', 'SecureLinkDeleted',
-        'AddedToSecureLink', 'RemovedFromSecureLink',
-        'AnonymousLinkCreated', 'AnonymousLinkUsed', 'AnonymousLinkUpdated', 'AnonymousLinkRemoved',
-        'CompanyLinkCreated', 'CompanyLinkUsed', 'CompanyLinkRemoved',
-        'AddedToGroup', 'RemovedFromGroup',
-        'SharingInheritanceBroken', 'SharingInheritanceReset'
-    )
-    $FileOperations = @('FileAccessed', 'FileDownloaded', 'FilePreviewed', 'FileAccessedExtended')
-
-    function EscHtml { param($s) [System.Net.WebUtility]::HtmlEncode("$s") }
-
-    function Get-TenantHintFromUrl {
-        <#
-            A sharing URL already names its tenant: contoso.sharepoint.com belongs to
-            contoso.onmicrosoft.com, because the SharePoint hostname prefix is minted from
-            the tenant's initial onmicrosoft prefix and stays in lockstep with it.
-
-            Connect-MgGraph -TenantId accepts any verified domain of a tenant, so that
-            derived domain is handed straight to it. No tenant lookup of our own: Graph
-            validates it, and a wrong value produces a real sign-in error rather than a
-            silent fallback.
-
-            Pinning matters most for consultants holding guest access in several tenants,
-            where an unpinned sign-in can authenticate against the wrong directory and
-            return a bare 404 that reads like a deleted link.
-
-            The host suffix also identifies the cloud, which saves supplying -Environment.
-            Vanity SharePoint domains break the prefix rule and are reported as such.
-        #>
+    # The form Graph wants a URL in: https://learn.microsoft.com/graph/api/shares-get#encoding-sharing-urls
+    function ConvertTo-ShareToken {
         param([string]$Value)
-
-        $out = [pscustomobject]@{ HostName = ''; Domain = ''; Environment = ''; Note = '' }
-        $uri = $null
-        try { $uri = [uri]$Value } catch { $out.Note = 'Not a parsable URL.'; return $out }
-        $h = "$($uri.Host)".ToLowerInvariant()
-        $out.HostName = $h
-
-        # Longest suffix first: .sharepoint-mil.us must win over .sharepoint.us.
-        $map = @(
-            @{ Suffix = '.sharepoint-mil.us'; Domain = '.onmicrosoft.us'; Env = 'USGovDoD' }
-            @{ Suffix = '.sharepoint.us'; Domain = '.onmicrosoft.us'; Env = 'USGov' }
-            @{ Suffix = '.sharepoint.cn'; Domain = '.partner.onmschina.cn'; Env = 'China' }
-            @{ Suffix = '.sharepoint.com'; Domain = '.onmicrosoft.com'; Env = 'Global' }
-        )
-        $m = $map | Where-Object { $h.EndsWith($_.Suffix) } | Select-Object -First 1
-        if (-not $m) {
-            $out.Note = "Host '$h' is not a recognized SharePoint hostname; a vanity SharePoint domain does this."
-            return $out
-        }
-
-        # contoso-my (OneDrive) and contoso-admin (admin center) share the tenant prefix.
-        $prefix = $h.Substring(0, $h.Length - $m.Suffix.Length) -replace '-(my|admin)$', ''
-        if (-not $prefix) { $out.Note = 'Could not extract a tenant prefix from the hostname.'; return $out }
-
-        $out.Domain = "$prefix$($m.Domain)"
-        $out.Environment = $m.Env
-        return $out
+        'u!' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Value)).TrimEnd('=').Replace('/', '_').Replace('+', '-')
     }
 
-    function ConvertTo-GraphShareToken {
-        # https://learn.microsoft.com/en-us/graph/api/shares-get#encoding-sharing-urls
-        # base64, strip '=' padding, '/' -> '_', '+' -> '-', prefix 'u!'.
+    # contoso.sharepoint.com and contoso-my.sharepoint.com belong to the tenant that owns
+    # contoso.onmicrosoft.com, and Connect-MgGraph -TenantId accepts any verified domain, so the
+    # derived name is all the sign-in needs.
+    function Get-TenantDomainFromUrl {
         param([string]$Value)
-        $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Value))
-        return 'u!' + $b64.TrimEnd('=').Replace('/', '_').Replace('+', '-')
+        if ($Value -match '^https://([a-z0-9-]+?)(-my|-admin)?\.sharepoint\.com([/:?#]|$)') { "$($Matches[1]).onmicrosoft.com".ToLowerInvariant() }
     }
 
-    function Get-GraphPages {
-        # Emits each record individually. Deliberately NOT "return , $array": that idiom
-        # hands the whole array back as ONE object, so a caller wrapping the result in @()
-        # gets a single nested element instead of N records. Member access on that nested
-        # array then silently MERGES every record (two ACEs become one with roles
-        # 'write, owner' and both ids joined), which is worse than an error because it
-        # looks like a plausible answer.
-        param([string]$Uri)
+    # The first $Max entries of a collection across its pages, and whether more exist.
+    function Get-GraphFirst {
+        param([string]$Uri, [int]$Max = [int]::MaxValue)
         $items = [System.Collections.Generic.List[object]]::new()
-        $next = $Uri
-        while ($next) {
-            $resp = Invoke-MgGraphRequest -Method GET -Uri $next -OutputType PSObject
-            if ($resp.value) { foreach ($v in $resp.value) { $items.Add($v) } }
-            $next = $resp.'@odata.nextLink'
+        while ($Uri -and $items.Count -le $Max) {
+            $page = Invoke-MgGraphRequest -Uri $Uri -OutputType PSObject
+            foreach ($entry in $page.value) { $items.Add($entry) }
+            $Uri = $page.'@odata.nextLink'
         }
-        return $items.ToArray()
+        [pscustomobject]@{ Items = @($items | Select-Object -First $Max); More = ($items.Count -gt $Max -or [bool]$Uri) }
     }
 
-    function Invoke-GraphSafe {
-        # Separates "not there / not allowed" from transport failures so callers can fall
-        # back on a 403/404 without swallowing throttling or auth breakage.
-        param([string]$Uri, [hashtable]$Headers)
-        try {
-            $splat = @{ Method = 'GET'; Uri = $Uri; OutputType = 'PSObject'; ErrorAction = 'Stop' }
-            if ($Headers -and $Headers.Count) { $splat.Headers = $Headers }
-            return @{ Ok = $true; Data = (Invoke-MgGraphRequest @splat) }
-        }
-        catch {
-            $msg = "$($_.Exception.Message)"
-            $status = 0
-            try { $status = [int]$_.Exception.StatusCode } catch { }
-            if (-not $status) { try { $status = [int]$_.Exception.Response.StatusCode } catch { } }
-            if (-not $status) {
-                if ($msg -match '\b403\b|[Ff]orbidden|accessDenied') { $status = 403 }
-                elseif ($msg -match '\b404\b|[Nn]ot ?[Ff]ound|itemNotFound') { $status = 404 }
+    # Graph's own error code and message. The SDK's error text is the whole HTTP exchange, and the
+    # JSON body inside it is the part that says what went wrong.
+    function Get-GraphError {
+        param($ErrorRecord)
+        $text = "$($ErrorRecord.ErrorDetails.Message)"
+        if (-not $text) { $text = "$($ErrorRecord.Exception.Message)" }
+        $result = [pscustomobject]@{ Status = [int]$ErrorRecord.Exception.Response.StatusCode; Code = ''; Message = $text }
+        if ($text -match '(?s)\{\s*"error"\s*:.*\}') {
+            try {
+                $body = $Matches[0] | ConvertFrom-Json
+                $result.Code = "$($body.error.code)"
+                $result.Message = "$($body.error.message)"
             }
-            return @{ Ok = $false; Status = $status; Error = $msg }
+            catch { $result.Code = '' }
         }
+        $result
     }
 
-    function ConvertFrom-SharePointLoginName {
-        <#
-            SharePoint stores principals as claims strings. Decoding them is what turns an
-            unreadable ACL row into an answer. Encodings covered here are the ones that
-            actually appear in SharePoint Online ACLs; anything else falls through to
-            'Unknown' with the raw value preserved rather than being guessed at.
-        #>
-        param([string]$LoginName)
-
-        $result = [pscustomobject]@{
-            Type       = 'Unknown'
-            Identifier = "$LoginName"
-            DirectoryId = ''
-            IsBroad    = $false
-            Note       = ''
-        }
-        if (-not $LoginName) { return $result }
-
-        $parts = "$LoginName" -split '\|'
-        $prefix = $parts[0]
-        $last = $parts[-1]
-
-        switch -Regex ("$LoginName") {
-            '^i:0#\.f\|membership\|' {
-                $result.Type = 'Entra user'
-                $result.Identifier = $last
-                if ($last -match '#EXT#') { $result.Type = 'Guest user' }
-                return $result
-            }
-            '^i:0#\.w\|' {
-                $result.Type = 'On-premises AD user'
-                $result.Identifier = $last
-                return $result
-            }
-            '^i:0[e5]\.t\|' {
-                $result.Type = 'Federated user'
-                $result.Identifier = $last
-                return $result
-            }
-            '^c:0\(\.s\|true$' {
-                $result.Type = 'Everyone'
-                $result.Identifier = 'Everyone (includes external users)'
-                $result.IsBroad = $true
-                $result.Note = 'Every authenticated user plus previously invited external users.'
-                return $result
-            }
-            '^c:0!\.s\|windows$' {
-                $result.Type = 'All authenticated users'
-                $result.Identifier = 'NT AUTHORITY\authenticated users'
-                $result.IsBroad = $true
-                return $result
-            }
-            '^c:0-\.f\|rolemanager\|spo-grid-all-users' {
-                $result.Type = 'Everyone except external users'
-                $result.Identifier = 'Everyone except external users'
-                $result.IsBroad = $true
-                $result.Note = 'Every member of the tenant directory.'
-                return $result
-            }
-            '^c:0o\.c\|federateddirectoryclaimprovider\|' {
-                $result.Type = 'Microsoft 365 group'
-                $id = $last
-                if ($id -match '_o$') {
-                    $result.Type = 'Microsoft 365 group (owners)'
-                    $id = $id -replace '_o$', ''
+    # GET requests for collections, sent through $batch 20 at a time. Returns one object per URL, in
+    # order: Status and, for a 200, Value with every page. Graph throttles inside a batch request by
+    # request: a throttled one comes back 429 with its own Retry-After while its neighbours succeed,
+    # so only those are sent again.
+    function Invoke-GraphBatch {
+        param([string[]]$Urls)
+        $results = New-Object object[] $Urls.Count
+        $pending = [System.Collections.Generic.List[int]]::new()
+        for ($i = 0; $i -lt $Urls.Count; $i++) { $pending.Add($i) }
+        for ($attempt = 1; $pending.Count -gt 0 -and $attempt -le 5; $attempt++) {
+            $again = [System.Collections.Generic.List[int]]::new()
+            $wait = 1
+            for ($start = 0; $start -lt $pending.Count; $start += 20) {
+                $chunk = $pending.GetRange($start, [Math]::Min(20, $pending.Count - $start))
+                $requests = @(foreach ($index in $chunk) { @{ id = "$index"; method = 'GET'; url = $Urls[$index] } })
+                $params = @{
+                    Method      = 'POST'
+                    Uri         = 'v1.0/$batch'
+                    Body        = (@{ requests = $requests } | ConvertTo-Json -Depth 4)
+                    ContentType = 'application/json'
+                    OutputType  = 'PSObject'
                 }
-                $result.DirectoryId = $id
-                $result.Identifier = $id
-                return $result
+                foreach ($response in (Invoke-MgGraphRequest @params).responses) {
+                    $index = [int]$response.id
+                    $value = @()
+                    if ($response.status -eq 200) {
+                        if ($response.body.value) { $value = @($response.body.value) }
+                        if ($response.body.'@odata.nextLink') { $value += (Get-GraphFirst -Uri $response.body.'@odata.nextLink').Items }
+                    }
+                    elseif ($response.status -in 429, 503, 504) {
+                        $again.Add($index)
+                        $wait = [Math]::Max($wait, [int]$response.headers.'Retry-After')
+                    }
+                    $results[$index] = [pscustomobject]@{ Status = [int]$response.status; Value = $value; Error = "$($response.body.error.code)" }
+                }
             }
-            '^c:0t\.c\|tenant\|' {
-                $result.Type = 'Entra security group'
-                $result.DirectoryId = $last
-                $result.Identifier = $last
-                return $result
-            }
-            '^c:0u\.c\|tenant\|' {
-                $result.Type = 'Entra directory object'
-                $result.DirectoryId = $last
-                $result.Identifier = $last
-                return $result
-            }
-            '^c:0h\.f\|rolemanager\|' {
-                $result.Type = 'Directory role'
-                $result.Identifier = $last
-                $result.IsBroad = $true
-                return $result
-            }
-            '^i:0#\.f\|rolemanager\|' {
-                $result.Type = 'Role'
-                $result.Identifier = $last
-                return $result
-            }
-            '^SharingLinks\.' {
-                # SharingLinks.{UniqueId}.{SharingLinkKind}.{ShareId}
-                $result.Type = 'Sharing link group'
-                $bits = "$LoginName" -split '\.'
-                if ($bits.Count -ge 4) { $result.Note = "Link kind: $($bits[2])" }
-                $result.Identifier = "$LoginName"
-                return $result
-            }
-            '^c:0\(\.s\|' {
-                $result.Type = 'Claim'
-                $result.Identifier = $last
-                return $result
-            }
+            $pending = $again
+            if ($pending.Count -gt 0 -and $attempt -lt 5) { Start-Sleep -Seconds $wait }
         }
+        $results
+    }
 
-        # Unrecognised claim: keep the last segment, which is the useful half of every
-        # encoding seen so far, but do not assert a type.
-        if ($parts.Count -gt 1) { $result.Identifier = $last; $result.Note = "Unrecognised claim prefix '$prefix'." }
-        return $result
+    # A Graph date as UTC, or nothing when there is none. Microsoft documents DateTime.MinValue in
+    # expirationDateTime as "no expiration".
+    function ConvertTo-UtcDate {
+        param($Value)
+        if ($Value -is [datetime] -and $Value.Year -gt 1) { $Value.ToUniversalTime() }
     }
 
     function Get-AccessLabel {
         param([string[]]$Roles)
-        $r = @($Roles | Where-Object { $_ })
-        if (-not $r) { return '(none)' }
-        $labels = foreach ($x in $r) {
-            switch -Regex ("$x") {
-                '^owner$'          { 'Full control' }
-                '^write$'          { 'Can edit' }
-                '^read$'           { 'Can view' }
-                '^review$'         { 'Can review' }
-                '^restricted'      { 'Restricted view' }
-                '^sp\.full ?control' { 'Full control' }
-                default            { "$x" }
+        $labels = foreach ($role in $Roles) {
+            switch ($role) {
+                'read' { 'Can view' }
+                'write' { 'Can edit' }
+                'owner' { 'Owner' }
+                'restrictedView' { 'Restricted view' }
+                default { $role }
             }
         }
-        return (($labels | Select-Object -Unique) -join ', ')
+        @($labels | Select-Object -Unique) -join ', '
     }
 
-    function Get-LinkDescription {
-        param($Link)
-        if (-not $Link) { return '' }
-        $scope = "$($Link.scope)"
-        $type = "$($Link.type)"
-        $scopeText = switch ($scope) {
-            'anonymous'      { 'Anyone with the link' }
-            'organization'   { 'Anyone in the organization' }
-            'users'          { 'Specific people' }
-            'existingAccess' { 'People with existing access' }
-            ''               { 'Sharing link' }
-            default          { $scope }
+    # The audience a link opens the item to, beyond the people named on it.
+    function Get-LinkAudience {
+        param([string]$Scope)
+        switch ($Scope) {
+            'anonymous' { [pscustomobject]@{ Name = 'Anyone with the link'; Type = 'Anyone'; Identifier = ''; External = $true; DirectoryId = ''; Notes = 'Works without signing in.' } }
+            'organization' { [pscustomobject]@{ Name = 'Everyone in the organization'; Type = 'Organization'; Identifier = ''; External = $false; DirectoryId = ''; Notes = 'Works for any account in the tenant that has the URL.' } }
         }
-        $typeText = switch ($type) {
-            'view'           { 'view' }
-            'edit'           { 'edit' }
-            'review'         { 'review' }
-            'embed'          { 'embed' }
-            'blocksDownload' { 'view, no download' }
-            'createOnly'     { 'upload only' }
-            ''               { '' }
-            default          { $type }
-        }
-        if ($typeText) { return "$scopeText ($typeText)" }
-        return $scopeText
     }
+
+    # Names the principal in one identity set. The facet Graph filled in (user, group, siteGroup,
+    # application) says most of it. The SharePoint claim in siteUser.loginName adds what the facets
+    # leave out: a guest has '#ext#' in it, the tenant-wide audiences are claims with no directory
+    # object behind them, and a Microsoft 365 group claim that ends in '_o' means the group's
+    # owners only. Each claim form below was read from a production tenant in December 2026,
+    # except three that follow Microsoft's documentation: Everyone, the email-code guest, and a
+    # Microsoft 365 group claim without '_o'.
+    function Get-PrincipalInfo {
+        param($Identity, [string]$SiteUrl)
+        $login = "$($Identity.siteUser.loginName)"
+        $principal = [pscustomobject]@{ Name = "$($Identity.siteUser.displayName)"; Type = 'Unrecognized'; Identifier = ''; External = $false; DirectoryId = ''; Notes = '' }
+        if ($Identity.siteGroup) {
+            $principal.Name = "$($Identity.siteGroup.displayName)"
+            $principal.Type = 'SharePoint group'
+            $principal.Notes = "Graph does not list a SharePoint group's members."
+            if ($SiteUrl) { $principal.Notes += " See $SiteUrl/_layouts/15/people.aspx?MembershipGroupId=$($Identity.siteGroup.id)" }
+        }
+        elseif ($Identity.group) {
+            $principal.Name = "$($Identity.group.displayName)"
+            $principal.DirectoryId = "$($Identity.group.id)"
+            $principal.Identifier = if ($Identity.group.email) { "$($Identity.group.email)" } else { $principal.DirectoryId }
+            # SharePoint uses the tenant claim for a security group and for a directory role alike, and
+            # Graph presents both as a group. Resolve-DirectoryPrincipal settles which, when it can.
+            $principal.Type = if ($login -match 'federateddirectoryclaimprovider\|.*_o$') { 'Microsoft 365 group owners' }
+            elseif ($login -match 'federateddirectoryclaimprovider') { 'Microsoft 365 group' }
+            elseif ($login -match '^c:0t\.c\|tenant\|') { 'Entra group or role' }
+            else { 'Group' }
+        }
+        elseif ($Identity.application) {
+            $principal.Name = if ($Identity.application.displayName) { "$($Identity.application.displayName)" } else { 'Application' }
+            $principal.Type = 'Application'
+            $principal.Identifier = "$($Identity.application.id)"
+        }
+        elseif ($login -match 'spo-grid-all-users') {
+            $principal.Type = 'Everyone except external users'
+            $principal.Notes = 'Every member account in the tenant.'
+        }
+        elseif ($login -eq 'c:0(.s|true') {
+            $principal.Type = 'Everyone'
+            $principal.Notes = 'Every account in the tenant, guests included.'
+        }
+        elseif ($Identity.user -or $login -match '^i:0#\.f\|membership\|') {
+            if ($Identity.user.displayName) { $principal.Name = "$($Identity.user.displayName)" }
+            $email = if ($Identity.user.email) { "$($Identity.user.email)" } else { "$($Identity.siteUser.email)" }
+            $principal.Identifier = if ($email) { $email } else { (($login -split '\|')[-1] -split '#')[-1] }
+            if ("$($Identity.user.id)" -match '^[0-9a-f-]{36}$') { $principal.DirectoryId = "$($Identity.user.id)" }
+            $principal.Type = if ($login -match '#ext#') { 'Guest' } elseif ($login -match 'urn(:|%3a)spo(:|%3a)guest#') { 'External (email code)' } else { 'User' }
+            $principal.External = $principal.Type -ne 'User'
+        }
+        else {
+            $principal.Identifier = $login
+            $principal.Notes = 'A SharePoint claim this script does not recognize, shown as SharePoint returned it.'
+        }
+        $principal
+    }
+
+    # Risk follows the size of the audience first and edit rights second. An expired link grants
+    # nothing, so its rows are Info whatever they name.
+    function Get-AccessRisk {
+        param($Row)
+        if ($Row.Expired) { return 'Info' }
+        $edit = $Row.CanEdit
+        switch ($Row.PrincipalType) {
+            'Anyone' { return 'Critical' }
+            { $_ -in 'Everyone', 'Everyone except external users' } { if ($edit) { return 'Critical' } return 'High' }
+            'Organization' { if ($edit) { return 'High' } return 'Medium' }
+        }
+        if ($Row.External) { if ($edit) { return 'High' } return 'Medium' }
+        if ($Row.PrincipalType -in 'Application', 'Directory role') { return 'Low' }
+        # A group stands for a number of people the row cannot show.
+        if ($Row.PrincipalType -match 'group|Unrecognized') { if ($edit) { return 'Medium' } return 'Low' }
+        'Info'
+    }
+
+    # One permission becomes one row per principal it names. A "people with existing access" link
+    # grants nothing (every item carries one), so it produces no row.
+    function ConvertTo-AccessRow {
+        param($Permission, [string]$ItemName, [string]$ItemUrl, [string]$SiteUrl, [hashtable]$Sources = @{}, $Submitted, [datetime]$Now)
+        $link = $Permission.link
+        if ($link.scope -eq 'existingAccess') { return }
+        $roles = @($Permission.roles)
+        $expires = ConvertTo-UtcDate -Value $Permission.expirationDateTime
+        $expired = $null -ne $expires -and $expires -lt $Now.ToUniversalTime()
+        $isSubmitted = $null -ne $Submitted -and $Submitted.id -eq $Permission.id
+
+        $principals = [System.Collections.Generic.List[object]]::new()
+        foreach ($audience in Get-LinkAudience -Scope $link.scope) { $principals.Add($audience) }
+        # A direct grant names its principal in grantedToV2. A link names its people in
+        # grantedToIdentitiesV2, the plural one. The older grantedTo and grantedToIdentities are
+        # not read: Microsoft announced their removal in March 2025.
+        foreach ($identity in @($Permission.grantedToV2) + @($Permission.grantedToIdentitiesV2)) {
+            if ($identity) { $principals.Add((Get-PrincipalInfo -Identity $identity -SiteUrl $SiteUrl)) }
+        }
+        if (-not $principals.Count) {
+            $principals.Add([pscustomobject]@{ Name = '(no one named)'; Type = 'None'; Identifier = ''; External = $false; DirectoryId = ''; Notes = 'Graph returned this permission without naming anyone.' })
+        }
+
+        foreach ($principal in $principals) {
+            $notes = @($principal.Notes)
+            if ($expired) { $notes = @("Expired $($expires.ToString('yyyy-MM-dd')), so the link no longer works.") + $notes }
+            $row = [pscustomobject]@{
+                Item          = $ItemName
+                ItemUrl       = $ItemUrl
+                Risk          = ''
+                Principal     = $principal.Name
+                Identifier    = $principal.Identifier
+                PrincipalType = $principal.Type
+                External      = $principal.External
+                ViaGroup      = ''
+                Access        = "$(Get-AccessLabel -Roles $roles)$(if ($link.preventsDownload) { ', download blocked' })"
+                CanEdit       = @($roles | Where-Object { $_ -notin 'read', 'restrictedView' }).Count -gt 0
+                Grant         = $(switch ("$($link.scope)") { '' { 'Direct grant' } 'anonymous' { 'Link: anyone' } 'organization' { 'Link: organization' } 'users' { 'Link: specific people' } default { "Link: $_" } })
+                SubmittedLink = $isSubmitted
+                Inherited     = $null -ne $Permission.inheritedFrom
+                InheritedFrom = "$($Sources["$($Permission.id)"])"
+                Expires       = $(if ($expires) { $expires.ToString('yyyy-MM-ddTHH:mm:ssZ') } else { '' })
+                Expired       = $expired
+                Roles         = $roles -join ', '
+                LinkUrl       = $(if ($isSubmitted -and $Submitted.link.webUrl) { "$($Submitted.link.webUrl)" } else { "$($link.webUrl)" })
+                PermissionId  = "$($Permission.id)"
+                DirectoryId   = $principal.DirectoryId
+                SiteUrl       = $SiteUrl
+                Notes         = @($notes | Where-Object { $_ }) -join ' '
+            }
+            $row.Risk = Get-AccessRisk -Row $row
+            $row
+        }
+    }
+
+    # Graph marks an inherited permission with an empty inheritedFrom and does not say where it was
+    # set. A permission keeps its id down the folder tree, so the nearest folder above the item
+    # that holds the same id without inheritedFrom is where it was set. Returns id -> folder name.
+    function Get-InheritanceSource {
+        param([string]$DriveId, [string]$ParentPath)
+        $names = @(($ParentPath -replace '^.*?root:', '').Trim('/') -split '/' | Where-Object { $_ } | ForEach-Object { [uri]::UnescapeDataString($_) })
+        $folders = @([pscustomobject]@{ Name = 'the library root'; Url = "/drives/$DriveId/root/permissions" })
+        for ($i = 0; $i -lt $names.Count; $i++) {
+            $path = @($names[0..$i] | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
+            $folders += [pscustomobject]@{ Name = $names[$i]; Url = "/drives/$DriveId/root:/${path}:/permissions" }
+        }
+        $responses = @(Invoke-GraphBatch -Urls @($folders | ForEach-Object Url))
+        $sources = @{}
+        # Root first, so a folder nearer the item replaces one above it.
+        for ($i = 0; $i -lt $folders.Count; $i++) {
+            foreach ($permission in $responses[$i].Value) {
+                if ($null -eq $permission.inheritedFrom) { $sources["$($permission.id)"] = $folders[$i].Name }
+            }
+        }
+        $sources
+    }
+
+    # The users in '<group id>/transitiveMembers' or '<group id>/owners', read once per run.
+    function Get-GroupMember {
+        param([string]$Path, [int]$Max)
+        if (-not $groupCache.ContainsKey($Path)) {
+            $uri = "v1.0/groups/$Path/microsoft.graph.user?`$select=id,displayName,userPrincipalName,mail,userType&`$top=999"
+            try { $groupCache[$Path] = Get-GraphFirst -Uri $uri -Max $Max }
+            catch { $groupCache[$Path] = [pscustomobject]@{ Items = @(); More = $false; Error = (Get-GraphError -ErrorRecord $_).Message } }
+        }
+        $groupCache[$Path]
+    }
+
+    # Passes every row through and follows each Entra group row with one row per person in it:
+    # the group's transitive members, or its owners when SharePoint granted access to the owners only.
+    function Add-GroupMemberRow {
+        param([object[]]$Rows, [int]$Max)
+        foreach ($row in $Rows) {
+            $row
+            if (-not $row.DirectoryId -or $row.PrincipalType -notlike '*group*') { continue }
+            $relation = if ($row.PrincipalType -like '*owners') { 'owners' } else { 'transitiveMembers' }
+            $people = Get-GroupMember -Path "$($row.DirectoryId)/$relation" -Max $Max
+            $extra = if ($people.Error) { "Its members could not be read: $($people.Error)" }
+            elseif ($people.More) { "Only the first $Max people are listed." }
+            elseif (-not $people.Items.Count) { 'It has no people in it.' }
+            else { "$($people.Items.Count) people listed below." }
+            $row.Notes = "$($row.Notes) $extra".Trim()
+            foreach ($person in $people.Items) {
+                $member = $row.PSObject.Copy()
+                $member.Principal = "$($person.displayName)"
+                $member.Identifier = if ($person.mail) { "$($person.mail)" } else { "$($person.userPrincipalName)" }
+                $member.External = "$($person.userType)" -eq 'Guest' -or "$($person.userPrincipalName)" -match '#EXT#'
+                $member.PrincipalType = if ($member.External) { 'Guest' } else { 'User' }
+                $member.ViaGroup = $row.Principal
+                $member.DirectoryId = "$($person.id)"
+                $member.Notes = ''
+                $member.Risk = Get-AccessRisk -Row $member
+                $member
+            }
+        }
+    }
+
+    # Two kinds of principal need the directory to be named properly. A permission names an
+    # application by its app id alone. And a tenant claim is a directory role when the directory
+    # has a role with that id (200), a group when it does not (404). A session that may not read
+    # the directory gets another status, and the row stays as SharePoint described it.
+    function Resolve-DirectoryPrincipal {
+        param($Row)
+        $uri = switch ($Row.PrincipalType) {
+            'Application' { "v1.0/servicePrincipals(appId='$($Row.Identifier)')?`$select=displayName" }
+            'Entra group or role' { "v1.0/directoryRoles/$($Row.DirectoryId)?`$select=displayName" }
+            default { return }
+        }
+        if (-not $directoryCache.ContainsKey($uri)) {
+            try { $directoryCache[$uri] = [pscustomobject]@{ Status = 200; Name = "$((Invoke-MgGraphRequest -Uri $uri -OutputType PSObject).displayName)" } }
+            catch { $directoryCache[$uri] = [pscustomobject]@{ Status = (Get-GraphError -ErrorRecord $_).Status; Name = '' } }
+        }
+        $found = $directoryCache[$uri]
+        if ($Row.PrincipalType -eq 'Application') {
+            if ($found.Name) { $Row.Principal = $found.Name }
+        }
+        elseif ($found.Status -eq 200) {
+            # SharePoint shows a role under its old name (Company Administrator); the directory's
+            # current one (Global Administrator) goes beside it.
+            $Row.PrincipalType = 'Directory role'
+            $Row.Identifier = $found.Name
+            $Row.Notes = 'Every account that holds this directory role.'
+        }
+        elseif ($found.Status -eq 404) { $Row.PrincipalType = 'Entra group' }
+        $Row.Risk = Get-AccessRisk -Row $Row
+    }
+
+    function ConvertTo-RowHtml {
+        param($Row, [switch]$WithItem)
+        $who = "<strong>$(HtmlEnc $Row.Principal)</strong>"
+        if ($Row.Identifier -and $Row.Identifier -ne $Row.Principal) { $who += "<div class='sub'>$(HtmlEnc $Row.Identifier)</div>" }
+        if ($Row.ViaGroup) { $who += "<div class='via'>in $(HtmlEnc $Row.ViaGroup)</div>" }
+        if ($Row.External -and $Row.PrincipalType -in $personTypes) { $who += "<div class='flags'>External</div>" }
+        $grant = HtmlEnc $Row.Grant
+        if ($Row.SubmittedLink) { $grant += " <span class='tag'>the submitted link</span>" }
+        $from = if (-not $Row.Inherited) { 'Set on this item' } elseif ($Row.InheritedFrom) { "Inherited from $($Row.InheritedFrom)" } else { 'Inherited from the site or library' }
+        $grant += "<div class='sub'>$(HtmlEnc $from)</div>"
+        $access = HtmlEnc $Row.Access
+        if ($Row.Expires) { $access += "<div class='sub'>$(if ($Row.Expired) { 'Expired' } else { 'Expires' }) $($Row.Expires.Substring(0, 10))</div>" }
+        $item = if ($WithItem) { "<td>$(HtmlEnc $Row.Item)</td>" } else { '' }
+        "<tr>$item<td>$who</td><td>$(HtmlEnc $Row.PrincipalType)</td><td>$grant</td><td>$access</td><td data-v='$($riskRank[$Row.Risk])'><span class='badge r-$($Row.Risk.ToLower())'>$($Row.Risk)</span></td><td class='note-cell'>$(HtmlEnc $Row.Notes)</td></tr>"
+    }
+    #endregion Helpers
 }
 
 process {
-    foreach ($u in $Url) { if ("$u".Trim()) { $CollectedUrls.Add("$u".Trim()) } }
+    foreach ($entry in $Url) { if ("$entry".Trim()) { $urlList.Add("$entry".Trim()) } }
 }
 
 end {
-    $targets = @($CollectedUrls | Select-Object -Unique)
-    if (-not $targets) { throw 'No URLs supplied.' }
+    $targets = @($urlList | Select-Object -Unique)
+    if (-not $targets) { throw 'No URL was supplied.' }
+    if (($ClientId -or $CertificateThumbprint) -and -not ($ClientId -and $CertificateThumbprint)) { throw 'Signing in as an app needs -ClientId and -CertificateThumbprint together.' }
+    $now = Get-Date
 
-    # -----------------------------------------------------------------------
-    # Tenant pinning, derived from the link host unless overridden
-    # -----------------------------------------------------------------------
-    $tenantHints = @()
-    foreach ($t in $targets) { $tenantHints += Get-TenantHintFromUrl -Value $t }
-    $distinctTenants = @($tenantHints | Where-Object { $_.Domain } | Select-Object -ExpandProperty Domain -Unique)
-    if ($distinctTenants.Count -gt 1) {
-        # A warning rather than a throw: a tenant that renamed its SharePoint domain serves
-        # both the old and new hostnames, so two hostnames are not proof of two tenants and
-        # blocking here would reject a legitimate old-link plus new-link comparison. If they
-        # really are different tenants, the sign-in serves only one and the others fail
-        # individually with their own message, which is more useful than refusing to start.
-        Write-Warning ("These URLs carry $($distinctTenants.Count) different SharePoint hostnames ($($distinctTenants -join ', ')). " +
-            "Signing in once, against $($distinctTenants[0]). That is fine when a tenant has renamed its domain, since both " +
-            'hostnames belong to it. If these really are separate tenants, run the script once per tenant.')
+    #region Sign-in
+    if (-not $TenantId) {
+        $derived = @($targets | ForEach-Object { Get-TenantDomainFromUrl -Value $_ } | Select-Object -Unique)
+        if (-not $derived) { throw "Could not tell the tenant from '$($targets[0])': its host is not <name>.sharepoint.com. Pass -TenantId." }
+        $TenantId = $derived[0]
+        if ($derived.Count -gt 1) { Write-Warning "The URLs name $($derived.Count) SharePoint tenants ($($derived -join ', ')). Signing in to $TenantId only; a URL from another tenant will not resolve." }
     }
-    # Prefer a hint that produced a domain, so a vanity-domain URL still yields an object to
-    # warn from instead of failing silently.
-    $derived = @($tenantHints | Where-Object { $_.Domain })[0]
-    if (-not $derived) { $derived = @($tenantHints)[0] }
-
-    # Connect-ExchangeOnline -Organization requires a domain and rejects a GUID, so it is
-    # tracked separately from -TenantId, which accepts either.
-    $ExoOrganization = "$($derived.Domain)"
-    if ($PSBoundParameters.ContainsKey('TenantId') -and $TenantId) {
-        # An explicit value wins and is never second-guessed. A tenant's vanity domain and
-        # its onmicrosoft domain are different strings for the same tenant, and nothing
-        # available here distinguishes that from a genuine mismatch, so warning on a string
-        # difference would fire on correct usage.
-        if ($TenantId -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-') { $ExoOrganization = $TenantId }
+    $appOnly = [bool]$ClientId
+    $connect = @{
+        TenantId     = $TenantId
+        ContextScope = 'Process'
+        NoWelcome    = $true
     }
-    elseif ($derived.Domain) {
-        # Connect-MgGraph -TenantId takes any verified domain of the tenant, so the derived
-        # onmicrosoft domain goes straight in and Graph validates it.
-        $TenantId = $derived.Domain
-        Write-Host "Pinning sign-in to $($derived.Domain), derived from the link host $($derived.HostName)." -ForegroundColor Green
-    }
-    else {
-        Write-Warning ("Could not derive a tenant from the link host. $($derived.Note) " +
-            'Signing in without pinning a tenant; pass -TenantId if the sign-in lands in the wrong directory.')
-    }
-
-    # The link host also identifies the cloud, so -Environment only needs supplying when
-    # the caller is overriding that inference.
-    if (-not $PSBoundParameters.ContainsKey('Environment') -and $derived.Environment -and $Environment -ne $derived.Environment) {
-        Write-Host "Graph environment set to $($derived.Environment) from the link host." -ForegroundColor Green
-        $Environment = $derived.Environment
-    }
-
-    # -----------------------------------------------------------------------
-    # Connect
-    # -----------------------------------------------------------------------
-    $connect = @{ NoWelcome = $true; ContextScope = 'Process'; Environment = $Environment }
-    $AppOnly = $false
-    if ($ClientId -or $CertificateThumbprint) {
-        if (-not ($ClientId -and $CertificateThumbprint)) {
-            throw 'App-only sign-in needs -ClientId and -CertificateThumbprint together.'
-        }
-        if (-not $TenantId) {
-            throw ('App-only sign-in needs a tenant, and one could not be derived from the link host. ' +
-                "$(if ($derived) { $derived.Note }) Pass -TenantId explicitly.")
-        }
+    if ($appOnly) {
         $connect.ClientId = $ClientId
         $connect.CertificateThumbprint = $CertificateThumbprint
-        $connect.TenantId = $TenantId
-        $AppOnly = $true
-        Write-Host 'Signing in to Microsoft Graph (app-only certificate)...' -ForegroundColor Cyan
     }
     else {
-        $connect.Scopes = $Scopes
-        if ($TenantId) { $connect.TenantId = $TenantId }
-        Write-Host 'Signing in to Microsoft Graph (delegated, read-only scopes)...' -ForegroundColor Cyan
+        $connect.Scopes = @('Sites.Read.All', 'Files.Read.All')
+        if ($ExpandGroups) { $connect.Scopes += 'GroupMember.Read.All', 'User.Read.All' }
+        # -LoginHint arrived in Microsoft.Graph.Authentication 2.39.0; older builds show the account picker.
+        if ($UserPrincipalName -and (Get-Command Connect-MgGraph).Parameters.ContainsKey('LoginHint')) { $connect.LoginHint = $UserPrincipalName }
     }
-
-    # No device-code fallback on purpose. Device code is increasingly blocked by Conditional
-    # Access because it is the mechanic behind a common phishing pattern (attacker generates
-    # the code, victim authenticates it), so offering it here would mostly produce a second,
-    # more confusing failure in the tenants this script is aimed at.
-    #
-    # That leaves one real failure mode worth translating: the Windows broker (WAM) cannot
-    # get a parent window handle in a windowless host such as the VS Code integrated console
-    # or the ISE, and MSAL surfaces that as "A window handle must be configured", which does
-    # not hint at the fix.
     try {
-        Connect-MgGraph @connect
+        Connect-MgGraph @connect -ErrorAction Stop
     }
     catch {
-        $m = "$($_.Exception.Message)"
-        if ($m -match 'window handle|RuntimeBroker|Object reference not set') {
-            throw ("Interactive sign-in could not start: the Windows broker (WAM) has no parent window in this host " +
-                "($($Host.Name)). Run this from a regular PowerShell 7 console rather than an embedded terminal, or " +
-                'use app-only auth with -ClientId and -CertificateThumbprint, which needs no interactive window at ' +
-                "all. Original error: $m")
+        # The Windows sign-in broker attaches its prompt to the host's window. An embedded terminal
+        # has none, and MSAL reports that as a missing window handle, which does not suggest the fix.
+        if (-not $appOnly -and "$_" -match 'window handle') {
+            throw "Interactive sign-in needs a console window and this host ($($Host.Name)) has none. Run the script in a PowerShell console window, or sign in as an app with -ClientId and -CertificateThumbprint. ($_)"
         }
-        throw
+        throw "Microsoft Graph sign-in failed: $_"
     }
-
-    $ctx = Get-MgContext
-    if (-not $ctx -or -not $ctx.TenantId) { throw 'Graph sign-in did not produce a usable context.' }
-    try {
-        $envInfo = Get-MgEnvironment -Name $ctx.Environment -ErrorAction Stop
-        if ($envInfo.GraphEndpoint) { $graphBase = "$($envInfo.GraphEndpoint)".TrimEnd('/') }
+    $context = Get-MgContext
+    # An app's token lists its application permissions here. Without a SharePoint one every call
+    # below returns a 403 that does not say why.
+    if ($appOnly -and -not (@($context.Scopes) -match '^(Sites|Files)\.')) {
+        throw "The app $ClientId holds no SharePoint permission in $TenantId. Grant it the Sites.Read.All application permission with admin consent, wait a few minutes for new tokens to carry it, then run again."
     }
-    catch { }
+    $signedInAs = if ($appOnly) { "app $($context.AppName) ($($context.ClientId))" } else { "$($context.Account)" }
+    Write-Host "Signed in to $TenantId as $signedInAs"
+    #endregion Sign-in
 
-    $orgName = ''
-    try {
-        $org = Invoke-MgGraphRequest -Method GET -Uri "$graphBase/v1.0/organization?`$select=displayName,id" -OutputType PSObject
-        $orgName = "$(@($org.value)[0].displayName)"
-    }
-    catch { }
-    if (-not $orgName) { $orgName = "$($ctx.TenantId)" }
-    $signedInAs = if ($AppOnly) { "app $($ctx.ClientId)" } else { "$($ctx.Account)" }
-    Write-Host "Connected: $orgName as $signedInAs" -ForegroundColor Green
-
-    if (-not $AppOnly) {
-        Write-Warning ('Delegated sign-in. Graph returns the COMPLETE permission list only to an owner or co-owner of ' +
-            'the item; every other caller silently receives just the permissions that apply to them. If this account ' +
-            'is not an owner or site collection admin of the target, the results below are incomplete with no error. ' +
-            'Use -ClientId/-CertificateThumbprint for an authoritative answer.')
-    }
-
-    # -----------------------------------------------------------------------
-    # Item resolution
-    # -----------------------------------------------------------------------
-    function Resolve-ItemFromShareToken {
-        # A bare GET does NOT redeem: redemption requires an explicit Prefer header, and by
-        # default none is sent. That is the whole reason to resolve links here rather than
-        # in a browser.
-        #
-        # The cost of sending nothing is that a caller with no existing access to the item
-        # gets a 403, which is precisely the investigator's position when they have
-        # deliberately not accepted the share. -RedeemIfNecessary opts in to
-        # redeemSharingLinkIfNecessary, which Microsoft documents as the option for peeking
-        # at a link's metadata, with access "only guaranteed to be granted for the duration
-        # of this request". Note the hedge in that wording: it promises the access is
-        # temporary, not that no permission record is written. Left off by default for that
-        # reason. redeemSharingLink, the durable form equivalent to clicking the link, is
-        # never sent by this script under any switch.
-        param([string]$Value, [switch]$Redeem)
-        $token = ConvertTo-GraphShareToken -Value $Value
-        $headers = $null
-        if ($Redeem) { $headers = @{ Prefer = 'redeemSharingLinkIfNecessary' } }
-        return Invoke-GraphSafe -Uri "$graphBase/v1.0/shares/$token/driveItem?`$select=id,name,webUrl,size,folder,file,createdBy,createdDateTime,lastModifiedBy,lastModifiedDateTime,parentReference,sharepointIds" -Headers $headers
-    }
-
-    function Resolve-ItemFromPathUrl {
-        <#
-            Fallback for a plain item URL: find the site by trying progressively shorter
-            server-relative paths (handles /sites/x, /teams/x, /personal/x, subsites, and
-            the root site), then match the drive whose webUrl prefixes the target, then
-            address the item by path. Uses only read scopes, so it also works when /shares
-            is refused.
-        #>
-        param([string]$Value)
-
-        $uri = $null
-        try { $uri = [uri]$Value } catch { return @{ Ok = $false; Status = 0; Error = "Not a parsable URL: $Value" } }
-        $host_ = $uri.Host
-        $segments = @(($uri.AbsolutePath.Trim('/') -split '/') | Where-Object { $_ })
-        if (-not $segments) { return @{ Ok = $false; Status = 0; Error = 'URL has no path.' } }
-
-        $site = $null
-        for ($take = [Math]::Min(4, $segments.Count); $take -ge 0; $take--) {
-            $candidate = ''
-            if ($take -gt 0) { $candidate = '/' + (($segments[0..($take - 1)] | ForEach-Object { [uri]::UnescapeDataString($_) }) -join '/') }
-            $siteUri = if ($candidate) { "$graphBase/v1.0/sites/$($host_):$($candidate):?`$select=id,webUrl,displayName" }
-                       else { "$graphBase/v1.0/sites/$($host_)?`$select=id,webUrl,displayName" }
-            $r = Invoke-GraphSafe $siteUri
-            if ($r.Ok -and $r.Data.id) { $site = $r.Data; break }
-        }
-        if (-not $site) { return @{ Ok = $false; Status = 404; Error = "Could not resolve a site from $Value" } }
-
-        $drives = Invoke-GraphSafe "$graphBase/v1.0/sites/$($site.id)/drives?`$select=id,name,webUrl"
-        if (-not $drives.Ok) { return @{ Ok = $false; Status = $drives.Status; Error = "Site resolved but drives could not be listed: $($drives.Error)" } }
-
-        $targetDecoded = [uri]::UnescapeDataString("$Value").TrimEnd('/')
-        $best = $null
-        foreach ($d in @($drives.Data.value)) {
-            $dw = [uri]::UnescapeDataString("$($d.webUrl)").TrimEnd('/')
-            if ($targetDecoded.StartsWith($dw, [StringComparison]::OrdinalIgnoreCase)) {
-                if (-not $best -or $dw.Length -gt ([uri]::UnescapeDataString("$($best.webUrl)").TrimEnd('/')).Length) { $best = $d }
-            }
-        }
-        if (-not $best) { return @{ Ok = $false; Status = 404; Error = "No document library in $($site.webUrl) matches $Value" } }
-
-        $driveWeb = [uri]::UnescapeDataString("$($best.webUrl)").TrimEnd('/')
-        $rel = $targetDecoded.Substring($driveWeb.Length).Trim('/')
-        $selectClause = "`$select=id,name,webUrl,size,folder,file,createdBy,createdDateTime,lastModifiedBy,lastModifiedDateTime,parentReference,sharepointIds"
-        $itemUri = if ($rel) {
-            $encRel = (($rel -split '/') | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
-            "$graphBase/v1.0/drives/$($best.id)/root:/$($encRel):?$selectClause"
-        }
-        else { "$graphBase/v1.0/drives/$($best.id)/root?$selectClause" }
-
-        return Invoke-GraphSafe $itemUri
-    }
-
-    function Get-ItemPermissions {
-        # Returns a FLAT enumeration of permission objects. See Get-GraphPages for why the
-        # comma idiom is avoided on both sides of this call.
-        param([string]$DriveId, [string]$ItemId)
-        try { return @(Get-GraphPages -Uri "$graphBase/v1.0/drives/$DriveId/items/$ItemId/permissions") }
-        catch { Write-Warning "  Could not read permissions for item $ItemId : $($_.Exception.Message)"; return @() }
-    }
-
-    # Entra group expansion. SharePoint groups are deliberately not attempted: Graph exposes
-    # them as an id plus a login name with no membership relationship.
-    $GroupMemberCache = @{}
-    function Get-GroupMembersCached {
-        param([string]$GroupId)
-        if (-not $GroupId) { return $null }
-        if ($GroupMemberCache.ContainsKey($GroupId)) { return $GroupMemberCache[$GroupId] }
-        $out = @{ Ok = $false; Members = @(); Truncated = $false; DisplayName = ''; Error = '' }
-        $meta = Invoke-GraphSafe "$graphBase/v1.0/groups/$($GroupId)?`$select=id,displayName,mail,groupTypes,securityEnabled"
-        if ($meta.Ok) { $out.DisplayName = "$($meta.Data.displayName)" }
-        $r = Invoke-GraphSafe "$graphBase/v1.0/groups/$GroupId/transitiveMembers/microsoft.graph.user?`$select=id,displayName,userPrincipalName,mail,userType&`$top=999"
-        if ($r.Ok) {
-            $members = @($r.Data.value)
-            $next = $r.Data.'@odata.nextLink'
-            while ($next -and $members.Count -lt $MaxGroupMembers) {
-                $more = Invoke-GraphSafe $next
-                if (-not $more.Ok) { break }
-                $members += @($more.Data.value)
-                $next = $more.Data.'@odata.nextLink'
-            }
-            $out.Ok = $true
-            if ($members.Count -gt $MaxGroupMembers) {
-                $out.Truncated = $true
-                $members = @($members | Select-Object -First $MaxGroupMembers)
-            }
-            elseif ($next) { $out.Truncated = $true }
-            $out.Members = $members
-        }
-        else { $out.Error = $r.Error }
-        $GroupMemberCache[$GroupId] = $out
-        return $out
-    }
-
-    # -----------------------------------------------------------------------
-    # Flatten one permission (ACE) into one row per principal
-    # -----------------------------------------------------------------------
-    function ConvertTo-AccessRows {
-        param($Ace, $Item, [string]$ItemLabel, [string]$SiteWebUrl)
-
-        $rows = [System.Collections.Generic.List[object]]::new()
-        $roles = @($Ace.roles)
-        $access = Get-AccessLabel -Roles $roles
-        $link = $Ace.link
-        $isLink = [bool]$link
-        $linkDesc = Get-LinkDescription -Link $link
-        $linkScope = "$($link.scope)"
-        # Graph hands this back as a [DateTime] here, not the ISO string the docs show, so a
-        # string match on the documented '0001-01-01' sentinel never fires: en-US renders
-        # DateTime.MinValue as '01/01/0001 00:00:00'. Normalise to a real DateTime, drop the
-        # sentinel, and emit ISO 8601 UTC, because '09/05/2026' is ambiguous in an artifact
-        # that may be read outside the US.
-        $expires = ''
-        if ($Ace.expirationDateTime) {
-            $expDt = [datetime]::MinValue
-            if ($Ace.expirationDateTime -is [datetime]) { $expDt = $Ace.expirationDateTime }
-            else { [void][datetime]::TryParse("$($Ace.expirationDateTime)", [ref]$expDt) }
-            if ($expDt -gt [datetime]::MinValue) { $expires = $expDt.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
-        }
-        $shareId = "$($Ace.shareId)"
-        $invitationEmail = "$($Ace.invitation.email)"
-
-        # Direct grants populate grantedToV2 (singular). Sharing links populate
-        # grantedToIdentitiesV2 (PLURAL). Reading only the singular property is why
-        # "specific people" invitees commonly render blank.
-        $identities = @()
-        if ($Ace.grantedToIdentitiesV2) { $identities += @($Ace.grantedToIdentitiesV2) }
-        elseif ($Ace.grantedToIdentities) { $identities += @($Ace.grantedToIdentities) }
-        if ($Ace.grantedToV2) { $identities += @($Ace.grantedToV2) }
-        elseif ($Ace.grantedTo -and -not $Ace.grantedToV2) { $identities += @($Ace.grantedTo) }
-
-        function New-Row {
-            param(
-                [string]$Principal, [string]$Identifier, [string]$PrincipalType,
-                [string]$ViaGroup = '', [string]$Notes = '', [bool]$Broad = $false,
-                [string]$DirectoryId = ''
-            )
-            $isGuest = ($PrincipalType -like '*Guest*') -or ($Identifier -match '#EXT#') -or
-                       ($PrincipalType -eq 'Anonymous')
-            # A group row stands for an unknown number of people. Ranking it Info would
-            # bury the single row that actually represents the largest population.
-            $isGroup = ($PrincipalType -match 'group') -and ($PrincipalType -notmatch 'Sharing link group')
-            $risk = 'Info'
-            if ($linkScope -eq 'anonymous') { $risk = 'Critical' }
-            elseif ($Broad -and ($roles -contains 'write' -or $roles -contains 'owner')) { $risk = 'Critical' }
-            elseif ($Broad) { $risk = 'High' }
-            elseif ($linkScope -eq 'organization' -and ($roles -contains 'write' -or $roles -contains 'owner')) { $risk = 'High' }
-            elseif ($linkScope -eq 'organization') { $risk = 'Medium' }
-            elseif ($isGuest -and ($roles -contains 'write' -or $roles -contains 'owner')) { $risk = 'High' }
-            elseif ($isGuest) { $risk = 'Medium' }
-            elseif ($isGroup -and ($roles -contains 'write' -or $roles -contains 'owner')) { $risk = 'Medium' }
-            elseif ($isGroup -or ($roles -contains 'owner')) { $risk = 'Low' }
-
-            if ($isGroup -and -not $ViaGroup) {
-                $Notes = if ($ExpandGroups) { "$Notes" }
-                         else { ("$Notes Group membership was not expanded, so the number of people this row represents is unknown. Rerun with -ExpandGroups.").Trim() }
-            }
-
-            [pscustomobject]@{
-                Item          = $ItemLabel
-                ItemUrl       = "$($Item.webUrl)"
-                Grant         = $(if ($isLink) { 'Sharing link' } else { 'Direct grant' })
-                LinkAudience  = $linkDesc
-                LinkUrl       = "$($link.webUrl)"
-                Principal     = $Principal
-                Identifier    = $Identifier
-                PrincipalType = $PrincipalType
-                ViaGroup      = $ViaGroup
-                Access        = $access
-                Roles         = ($roles -join ', ')
-                External      = $isGuest
-                Expires       = $expires
-                Risk          = $risk
-                PermissionId  = "$($Ace.id)"
-                ShareId       = $shareId
-                DirectoryId   = $DirectoryId
-                SiteUrl       = $SiteWebUrl
-                Notes         = $Notes
-            }
-        }
-
-        # An anonymous link grants access with no identity attached at all.
-        if ($linkScope -eq 'anonymous') {
-            $rows.Add((New-Row -Principal 'Anyone with the link' -Identifier '(no sign-in required)' `
-                        -PrincipalType 'Anonymous' -Broad $true `
-                        -Notes 'Anonymous "Anyone" link. Anyone holding the URL can open this, inside or outside the tenant, with no authentication and no audit identity.'))
-        }
-        elseif ($linkScope -eq 'organization' -and -not $identities) {
-            $rows.Add((New-Row -Principal 'Everyone in the organization' -Identifier "$orgName" `
-                        -PrincipalType 'Organization' -Broad $true `
-                        -Notes 'Organization-wide link. Every signed-in tenant member who holds the URL can open this.'))
-        }
-
-        foreach ($idset in $identities) {
-            $handled = $false
-
-            foreach ($kind in @('user', 'group', 'application', 'device')) {
-                $ident = $idset.$kind
-                if (-not $ident) { continue }
-                $handled = $true
-                $name = "$($ident.displayName)"
-                $id = "$($ident.id)"
-                $type = switch ($kind) {
-                    'user'        { 'Entra user' }
-                    'group'       { 'Entra group' }
-                    'application' { 'Application' }
-                    'device'      { 'Device' }
-                }
-                $ident2 = $id
-                # SharePoint mirrors the same principal into siteUser/siteGroup with the
-                # claim login name, which carries the UPN and the real principal class.
-                $site = $idset.siteUser
-                if (-not $site) { $site = $idset.siteGroup }
-                if (-not $site) { $site = $idset.sharePointGroup }
-                $decoded = $null
-                if ($site -and $site.loginName) {
-                    $decoded = ConvertFrom-SharePointLoginName -LoginName "$($site.loginName)"
-                    if ($decoded.Identifier -and $decoded.Identifier -ne "$($site.loginName)") { $ident2 = $decoded.Identifier }
-                    if ($decoded.Type -ne 'Unknown') { $type = $decoded.Type }
-                }
-                if (-not $name -and $site) { $name = "$($site.displayName)" }
-
-                $broad = [bool]($decoded -and $decoded.IsBroad)
-                $note = ''
-                if ($decoded) { $note = $decoded.Note }
-                $dirId = ''
-                if ($decoded -and $decoded.DirectoryId) { $dirId = $decoded.DirectoryId }
-                elseif ($kind -eq 'group') { $dirId = $id }
-
-                $rows.Add((New-Row -Principal $name -Identifier $ident2 -PrincipalType $type `
-                            -Notes $note -Broad $broad -DirectoryId $dirId))
-
-                # Flatten Entra groups to named people. This is the difference between
-                # "6 rows with access" and "6 rows covering 431 people".
-                if ($ExpandGroups -and $dirId -and $type -match 'group') {
-                    $g = Get-GroupMembersCached -GroupId $dirId
-                    if ($g -and $g.Ok) {
-                        foreach ($m in $g.Members) {
-                            $mType = if ("$($m.userType)" -eq 'Guest') { 'Guest user' } else { 'Entra user' }
-                            $rows.Add((New-Row -Principal "$($m.displayName)" -Identifier "$($m.userPrincipalName)" `
-                                        -PrincipalType $mType -ViaGroup $name `
-                                        -Notes 'Transitive member of the group above.'))
-                        }
-                        if ($g.Truncated) {
-                            $rows.Add((New-Row -Principal "(membership truncated)" -Identifier "$dirId" `
-                                        -PrincipalType 'Notice' -ViaGroup $name `
-                                        -Notes "More than $MaxGroupMembers members. Raise -MaxGroupMembers to list them all."))
-                        }
-                    }
-                    elseif ($g) {
-                        $rows.Add((New-Row -Principal "(membership unavailable)" -Identifier "$dirId" `
-                                    -PrincipalType 'Notice' -ViaGroup $name `
-                                    -Notes "Group members could not be read: $($g.Error)"))
-                    }
-                }
-                break
-            }
-
-            if ($handled) { continue }
-
-            # No user/group facet: SharePoint-only principal (site user or site group).
-            $site = $idset.siteUser
-            if (-not $site) { $site = $idset.siteGroup }
-            if (-not $site) { $site = $idset.sharePointGroup }
-            if (-not $site) { continue }
-
-            $decoded = ConvertFrom-SharePointLoginName -LoginName "$($site.loginName)"
-            $type = $decoded.Type
-            $note = $decoded.Note
-            if ($idset.siteGroup -or $idset.sharePointGroup) {
-                if ($type -eq 'Unknown') { $type = 'SharePoint group' }
-                if ($SiteWebUrl -and $site.id -match '^\d+$') {
-                    $note = ("$note Graph cannot enumerate SharePoint group members; view them at " +
-                             "$SiteWebUrl/_layouts/15/people.aspx?MembershipGroupId=$($site.id)").Trim()
-                }
-                else {
-                    $note = "$note Graph cannot enumerate SharePoint group members.".Trim()
-                }
-            }
-
-            $rows.Add((New-Row -Principal "$($site.displayName)" -Identifier $decoded.Identifier `
-                        -PrincipalType $type -Notes $note -Broad $decoded.IsBroad -DirectoryId $decoded.DirectoryId))
-
-            if ($ExpandGroups -and $decoded.DirectoryId -and $type -match 'group') {
-                $g = Get-GroupMembersCached -GroupId $decoded.DirectoryId
-                if ($g -and $g.Ok) {
-                    foreach ($m in $g.Members) {
-                        $mType = if ("$($m.userType)" -eq 'Guest') { 'Guest user' } else { 'Entra user' }
-                        $rows.Add((New-Row -Principal "$($m.displayName)" -Identifier "$($m.userPrincipalName)" `
-                                    -PrincipalType $mType -ViaGroup "$($site.displayName)" `
-                                    -Notes 'Transitive member of the group above.'))
-                    }
-                    if ($g.Truncated) {
-                        $rows.Add((New-Row -Principal '(membership truncated)' -Identifier "$($decoded.DirectoryId)" `
-                                    -PrincipalType 'Notice' -ViaGroup "$($site.displayName)" `
-                                    -Notes "More than $MaxGroupMembers members. Raise -MaxGroupMembers to list them all."))
-                    }
-                }
-            }
-        }
-
-        # An invitation that has not been redeemed carries no principal yet, only an email.
-        if (-not $rows.Count -and $invitationEmail) {
-            $rows.Add((New-Row -Principal $invitationEmail -Identifier $invitationEmail `
-                        -PrincipalType 'Unredeemed invitation' `
-                        -Notes 'Invitation sent but not yet redeemed; no account is attached to the grant yet.'))
-        }
-        if (-not $rows.Count) {
-            # An existingAccess link legitimately carries no identities: it grants nothing new
-            # and exists only so a URL can be handed to people who already have access. Saying
-            # "identity withheld" there would invent a privilege problem that does not exist.
-            $noIdNote = if ($linkScope -eq 'existingAccess') {
-                'An "existing access" link grants no new permissions, so it carries no identities by design. Who can open it is determined entirely by the other rows on this item.'
-            }
-            else {
-                'Graph returned this permission with no identity facet. The most common cause is a low-privilege caller: identity and secret fields are withheld from callers who could not have created the permission.'
-            }
-            $rows.Add((New-Row -Principal '(no identity returned)' -Identifier '' -PrincipalType 'Unknown' -Notes $noIdNote))
-        }
-        # Flat emission, same reasoning as Get-GraphPages. Today's callers all use
-        # foreach, which enumerates and would survive the comma idiom, but a future
-        # caller reaching for @() would silently get one merged row instead of N.
-        return $rows.ToArray()
-    }
-
-    # -----------------------------------------------------------------------
-    # Per-URL processing
-    # -----------------------------------------------------------------------
-    $now = Get-Date
-    $stamp = $now.ToString('yyyyMMdd_HHmmss')
-    if (-not $OutputFolder) { $OutputFolder = Join-Path ([Environment]::GetFolderPath('Desktop')) 'SharingLinkAccess' }
-    if (-not (Test-Path $OutputFolder)) { $null = New-Item -ItemType Directory -Path $OutputFolder -Force }
-
-    $allRows = [System.Collections.Generic.List[object]]::new()
+    #region Resolve and read
+    $select = 'id,name,webUrl,folder,file,lastModifiedDateTime,lastModifiedBy,parentReference,sharepointIds'
     $reports = [System.Collections.Generic.List[object]]::new()
-
-    # A tenant that has renamed its SharePoint domain keeps the old hostname alive as a
-    # redirect, and old links keep circulating for years. Following that redirect from
-    # /shares can loop, which surfaces as "Too many redirects performed" rather than as
-    # anything mentioning a rename. Ask the tenant what its current host actually is so a
-    # legacy-host link can be retried against it instead of guessed at.
-    $TenantSpoHost = ''
-    try {
-        $rootSite = Invoke-MgGraphRequest -Method GET -Uri "$graphBase/v1.0/sites/root?`$select=webUrl" -OutputType PSObject
-        if ($rootSite.webUrl) { $TenantSpoHost = ([uri]"$($rootSite.webUrl)").Host }
-    }
-    catch { Write-Verbose "Could not read the tenant root site: $($_.Exception.Message)" }
-
-    function Get-HostRewrittenUrl {
-        # Plain string swap of the authority. UriBuilder re-encodes the path, which mangles
-        # the ':f:' segment and the base64url token that identify a sharing link.
-        param([string]$Value, [string]$NewHost)
-        if (-not $NewHost) { return '' }
-        $current = ''
-        try { $current = ([uri]$Value).Host } catch { return '' }
-        if (-not $current -or $current -ieq $NewHost) { return '' }
-        return ($Value -replace ('(?i)^(https?://)' + [regex]::Escape($current)), ('${1}' + $NewHost))
-    }
-
     foreach ($target in $targets) {
-        Write-Host ''
-        Write-Host "Resolving: $target" -ForegroundColor Cyan
-
-        # What the caller actually handed over, kept separate from the working URL. A
-        # hostname rewrite must not silently rewrite the record of what was submitted:
-        # in an evidence artifact those are two different facts.
-        $submittedUrl = $target
-        $rewrittenUrl = ''
-
-        $linkHost = ''
-        try { $linkHost = ([uri]$target).Host } catch { }
-        if ($TenantSpoHost -and $linkHost -and $linkHost -ine $TenantSpoHost) {
-            Write-Host ("  Link host is $linkHost but this tenant now serves SharePoint at $TenantSpoHost (renamed domain, or a link from elsewhere).") -ForegroundColor Yellow
+        Write-Host "Resolving $target"
+        try {
+            # One request for the item and for the permission the URL itself represents. No Prefer
+            # header, so nothing is redeemed.
+            $share = Invoke-MgGraphRequest -Uri "v1.0/shares/$(ConvertTo-ShareToken -Value $target)?`$expand=driveItem(`$select=$select),permission" -OutputType PSObject
         }
-
-        $looksLikeSharingLink = $target -match $SharingUrlPattern
-        $res = Resolve-ItemFromShareToken -Value $target -Redeem:$RedeemIfNecessary
-        $resolvedVia = 'shares API'
-        if ($RedeemIfNecessary) { $resolvedVia = 'shares API with redeemSharingLinkIfNecessary' }
-
-        # Retry on the tenant's current host. The sharing token identifies the item, not the
-        # hostname, so it stays valid once the legacy-domain redirect is taken out of play.
-        $retryError = ''
-        if (-not $res.Ok) {
-            $alt = Get-HostRewrittenUrl -Value $target -NewHost $TenantSpoHost
-            if ($alt) {
-                Write-Host "  Retrying on the tenant's current SharePoint host ($TenantSpoHost)..." -ForegroundColor Yellow
-                $altRes = Resolve-ItemFromShareToken -Value $alt -Redeem:$RedeemIfNecessary
-                if ($altRes.Ok) {
-                    $res = $altRes
-                    $target = $alt
-                    $rewrittenUrl = $alt
-                    $resolvedVia = "$resolvedVia, after rewriting a legacy SharePoint hostname"
-                }
-                else { $retryError = "$($altRes.Error)" }
+        catch {
+            $problem = Get-GraphError -ErrorRecord $_
+            $why = switch ($problem.Status) {
+                404 { ' There is no such sharing link. It was deleted, or the URL is incomplete.' }
+                403 { " Graph refused. The link has expired or was removed, or the URL is not an item in this tenant$(if (-not $appOnly) { ", or $signedInAs has no access to the item (an admin role by itself does not give access to content; sign in as an app with -ClientId and -CertificateThumbprint)" })." }
+                default { if ($problem.Message -match 'redirect') { ' If the tenant renamed its SharePoint domain, replace the old host name in the URL with the current one.' } }
             }
-        }
-
-        if (-not $res.Ok) {
-            $firstError = $res.Error
-            $firstStatus = $res.Status
-            if (-not $looksLikeSharingLink) {
-                Write-Host '  /shares declined; falling back to site/drive/path resolution...' -ForegroundColor Yellow
-                $res = Resolve-ItemFromPathUrl -Value $target
-                $resolvedVia = 'site/drive path walk'
-                if (-not $res.Ok) {
-                    $alt = Get-HostRewrittenUrl -Value $target -NewHost $TenantSpoHost
-                    if ($alt) {
-                        $res = Resolve-ItemFromPathUrl -Value $alt
-                        if ($res.Ok) { $resolvedVia = 'site/drive path walk, after rewriting a legacy SharePoint hostname' }
-                    }
-                }
-            }
-            if (-not $res.Ok) {
-                # Additive, not exclusive. The first attempt and the rewritten-host retry can
-                # fail for different reasons, and the second reason is often the more useful
-                # one: a redirect loop followed by a 403 means the rewrite got past the
-                # redirect and then hit a permission wall. Reporting only the first failure
-                # buries that.
-                $hints = @()
-                if ($firstError -match 'Too many redirects') {
-                    $h = ' A redirect loop means the link host keeps handing the request onward, which is what a renamed SharePoint domain does to links minted before the rename.'
-                    if ($TenantSpoHost) {
-                        # Do not claim the item is gone. A sharing token is minted against the
-                        # original host, so rewriting the host can invalidate the token itself;
-                        # a failed retry says nothing either way about whether the item exists.
-                        $h += " Retrying on $TenantSpoHost also failed, which does NOT establish that the item is gone: the sharing token is issued against the original hostname, so moving it to another host can invalidate the token rather than the item."
-                        $h += " To settle whether the content still exists, pass the item's plain path URL on $TenantSpoHost instead of the sharing link. That route never uses a token."
-                    }
-                    else { $h += ' The tenant root site could not be read to find the current hostname, so no retry was attempted.' }
-                    $hints += $h
-                }
-                if ($firstStatus -eq 403 -or $retryError -match 'Forbidden|accessDenied|\b403\b') {
-                    $hints += (' A 403 was returned, meaning Graph reached the item and refused, which is different from the item not existing.' +
-                        ' Two causes, in order of likelihood:' +
-                        ' (1) The signed-in account has no access to the item. That is the normal state for an investigator who deliberately did not accept the share, and a bare /shares GET grants nothing.' +
-                        " Resolve it by signing in app-only with -ClientId and -CertificateThumbprint, which is treated as an owner and sees the whole ACL, or by passing the item's plain path URL if you know it, or with -RedeemIfNecessary to send the documented metadata-peek header." +
-                        ' (2) Scopes. Microsoft documents /shares as requiring Files.ReadWrite (delegated) or Files.ReadWrite.All / Sites.ReadWrite.All (application); this script requests read-only scopes by default, so -Scopes can add one.')
-                }
-                if ($firstStatus -eq 404 -and -not $hints.Count) {
-                    $hints += ' A 404 here usually means the link was deleted, expired, or was issued by a different tenant than the one signed in to.'
-                }
-                $hint = ($hints -join '')
-                Write-Warning "Could not resolve '$target'. shares API: $firstError$hint"
-                if ($retryError) { Write-Warning "  Retry on ${TenantSpoHost}: $retryError" }
-                if ($resolvedVia -like 'site/drive path walk*') { Write-Warning "  Path fallback also failed: $($res.Error)" }
-                continue
-            }
-        }
-
-        $item = $res.Data
-        $driveId = "$($item.parentReference.driveId)"
-        $itemId = "$($item.id)"
-        $isFolder = [bool]$item.folder
-        $itemLabel = "$($item.name)"
-        if (-not $itemLabel) { $itemLabel = '(root)' }
-        $siteWebUrl = ''
-        if ($item.sharepointIds -and $item.sharepointIds.siteUrl) { $siteWebUrl = "$($item.sharepointIds.siteUrl)".TrimEnd('/') }
-
-        Write-Host "  $($(if ($isFolder) { 'Folder' } else { 'File' })): $itemLabel" -ForegroundColor Green
-        Write-Host "  Actual location: $($item.webUrl)"
-        # Never print "not redeemed" when a Prefer header was in fact sent. This line is the
-        # script's central safety claim, so it has to track what actually happened.
-        if ($RedeemIfNecessary) {
-            Write-Host "  Resolved via $resolvedVia" -ForegroundColor Yellow
-            Write-Host "  Prefer: redeemSharingLinkIfNecessary WAS sent. $signedInAs may now appear in this item's access list." -ForegroundColor Yellow
-        }
-        else {
-            Write-Host "  Resolved via $resolvedVia (link NOT redeemed; no Prefer header sent)"
-        }
-        if ($rewrittenUrl) { Write-Host "  Note: resolved against the rewritten host, not the URL as submitted." -ForegroundColor Yellow }
-
-        if (-not $driveId -or -not $itemId) {
-            Write-Warning '  Resolved item is missing driveId/id; cannot read permissions.'
+            Write-Warning "Could not resolve $target.$why Graph said: $("$($problem.Status) $($problem.Code) $($problem.Message)".Trim())"
             continue
         }
+        $item = $share.driveItem
+        $submitted = $share.permission
+        $driveId = "$($item.parentReference.driveId)"
+        $siteUrl = "$($item.sharepointIds.siteUrl)".TrimEnd('/')
+        # A library's root item is named "root", so it is shown as the library and its site, taken
+        # from the last part of each address.
+        $name = if ($item.parentReference.path) { "$($item.name)" } else { "$([uri]::UnescapeDataString(([uri]"$($item.webUrl)").Segments[-1]).Trim('/')) (library root, $(($siteUrl -split '/')[-1]))" }
+        Write-Host "  $(if ($item.folder) { 'Folder' } else { 'File' }) '$name' at $([uri]::UnescapeDataString("$($item.webUrl)"))"
 
-        $perms = @(Get-ItemPermissions -DriveId $driveId -ItemId $itemId)
-        Write-Host "  $($perms.Count) permission entries"
+        $permissions = @((Get-GraphFirst -Uri "v1.0/drives/$driveId/items/$($item.id)/permissions").Items)
+        $grants = @($permissions | Where-Object { $_.link.scope -ne 'existingAccess' })
+        $sources = @{}
+        if ($item.parentReference.path -and @($grants | Where-Object { $null -ne $_.inheritedFrom }).Count) {
+            $sources = Get-InheritanceSource -DriveId $driveId -ParentPath $item.parentReference.path
+        }
+        $rowArgs = @{
+            ItemName  = $name
+            ItemUrl   = "$($item.webUrl)"
+            SiteUrl   = $siteUrl
+            Sources   = $sources
+            Submitted = $submitted
+            Now       = $now
+        }
+        $rows = @($grants | ForEach-Object { ConvertTo-AccessRow -Permission $_ @rowArgs })
 
-        $rows = [System.Collections.Generic.List[object]]::new()
-        foreach ($ace in $perms) {
-            foreach ($r in (ConvertTo-AccessRows -Ace $ace -Item $item -ItemLabel $itemLabel -SiteWebUrl $siteWebUrl)) { $rows.Add($r) }
+        $childRows = @()
+        $childNote = ''
+        if ($IncludeChildren -and $item.folder) {
+            $children = Get-GraphFirst -Uri "v1.0/drives/$driveId/items/$($item.id)/children?`$select=id,name,webUrl&`$top=200" -Max $MaxChildren
+            $onFolder = @($permissions | ForEach-Object id)
+            $responses = @(Invoke-GraphBatch -Urls @($children.Items | ForEach-Object { "/drives/$driveId/items/$($_.id)/permissions" }))
+            $unread = 0
+            for ($i = 0; $i -lt $children.Items.Count; $i++) {
+                if ($responses[$i].Status -ne 200) { $unread++; continue }
+                # The child's own permissions: not inherited, and not a copy of one the folder holds.
+                $own = @($responses[$i].Value | Where-Object { $null -eq $_.inheritedFrom -and $_.link.scope -ne 'existingAccess' -and $onFolder -notcontains $_.id })
+                $childArgs = @{
+                    ItemName = "$($children.Items[$i].name)"
+                    ItemUrl  = "$($children.Items[$i].webUrl)"
+                    SiteUrl  = $siteUrl
+                    Now      = $now
+                }
+                $childRows += @($own | ForEach-Object { ConvertTo-AccessRow -Permission $_ @childArgs })
+            }
+            $childNote = "Checked $($children.Items.Count - $unread) item(s) directly inside the folder$(if ($children.More) { ", the first $MaxChildren of more" })$(if ($unread) { "; $unread could not be read" })."
         }
 
-        # -------------------------------------------------------------------
-        # Inheritance inference. SharePoint document libraries do not return
-        # inheritedFrom, so the only available evidence is whether the same
-        # (principal + roles) signature also exists on an ancestor. Reported as an
-        # inference, never as fact.
-        # -------------------------------------------------------------------
-        $ancestors = [System.Collections.Generic.List[object]]::new()
-        $inheritedSignatures = @{}
-        if (-not $SkipInheritanceCheck) {
-            Write-Host '  Walking ancestors to infer inherited vs unique permissions...'
-            $cursorId = "$($item.parentReference.id)"
-            $depth = 0
-            while ($cursorId -and $depth -lt $MaxAncestorDepth) {
-                $depth++
-                $a = Invoke-GraphSafe "$graphBase/v1.0/drives/$driveId/items/$($cursorId)?`$select=id,name,webUrl,parentReference,root"
-                if (-not $a.Ok) { break }
-                $aPerms = @(Get-ItemPermissions -DriveId $driveId -ItemId "$($a.Data.id)")
-                $aRows = [System.Collections.Generic.List[object]]::new()
-                foreach ($ace in $aPerms) {
-                    foreach ($r in (ConvertTo-AccessRows -Ace $ace -Item $a.Data -ItemLabel "$($a.Data.name)" -SiteWebUrl $siteWebUrl)) { $aRows.Add($r) }
-                }
-                foreach ($r in $aRows) {
-                    if ($r.ViaGroup) { continue }
-                    $sig = "$($r.Identifier)|$($r.Roles)|$($r.Grant)"
-                    if (-not $inheritedSignatures.ContainsKey($sig)) { $inheritedSignatures[$sig] = "$($a.Data.name)" }
-                }
-                $ancestors.Add([pscustomobject]@{
-                        Name  = "$($a.Data.name)"
-                        Url   = "$($a.Data.webUrl)"
-                        Count = $aRows.Count
-                    })
-                if ($a.Data.root) { break }
-                $cursorId = "$($a.Data.parentReference.id)"
-            }
-            foreach ($r in $rows) {
-                if ($r.ViaGroup) { continue }
-                $sig = "$($r.Identifier)|$($r.Roles)|$($r.Grant)"
-                if ($inheritedSignatures.ContainsKey($sig)) {
-                    $r.Notes = ("Also present on ancestor '$($inheritedSignatures[$sig])', so this access most likely predates the link and was inherited. $($r.Notes)").Trim()
-                }
-            }
+        foreach ($row in @($rows) + @($childRows)) { Resolve-DirectoryPrincipal -Row $row }
+        if ($ExpandGroups) {
+            $rows = @(Add-GroupMemberRow -Rows $rows -Max $MaxGroupMembers)
+            $childRows = @(Add-GroupMemberRow -Rows $childRows -Max $MaxGroupMembers)
         }
 
-        # -------------------------------------------------------------------
-        # Children with permissions that differ from the parent
-        # -------------------------------------------------------------------
-        $childFindings = [System.Collections.Generic.List[object]]::new()
-        if ($IncludeChildren -and $isFolder) {
-            Write-Host "  Checking up to $MaxChildren children for permissions that differ..."
-            $kids = @()
-            $kr = Invoke-GraphSafe "$graphBase/v1.0/drives/$driveId/items/$itemId/children?`$select=id,name,webUrl,folder,file&`$top=$MaxChildren"
-            if ($kr.Ok) { $kids = @($kr.Data.value | Select-Object -First $MaxChildren) }
-            $parentSigs = @{}
-            foreach ($r in $rows) { if (-not $r.ViaGroup) { $parentSigs["$($r.Identifier)|$($r.Roles)|$($r.Grant)"] = $true } }
-            foreach ($kid in $kids) {
-                $kp = @(Get-ItemPermissions -DriveId $driveId -ItemId "$($kid.id)")
-                foreach ($ace in $kp) {
-                    foreach ($r in (ConvertTo-AccessRows -Ace $ace -Item $kid -ItemLabel "$($kid.name)" -SiteWebUrl $siteWebUrl)) {
-                        if ($r.ViaGroup) { continue }
-                        $sig = "$($r.Identifier)|$($r.Roles)|$($r.Grant)"
-                        if (-not $parentSigs.ContainsKey($sig)) {
-                            $r.Notes = ("Present on this child but not on the shared folder: inheritance is broken here. $($r.Notes)").Trim()
-                            $childFindings.Add($r)
-                        }
-                    }
-                }
-            }
-            Write-Host "    $($childFindings.Count) child-level permissions not present on the folder"
-        }
+        # Graph gives the full list to an app with Sites.Read.All and to the item's owner. A signed-in
+        # user who is named as an owner is the one case a delegated run can confirm.
+        $complete = $appOnly -or [bool](@($permissions | Where-Object { $_.roles -contains 'owner' -and "$($_.grantedToV2.siteUser.loginName)" -like "*|$($context.Account)" }).Count)
+        if (-not $complete) { Write-Warning "  Could not confirm this list is complete: $signedInAs is not named as an owner of '$name', and Graph returns the full list only to an owner. Sign in as an app (-ClientId, -CertificateThumbprint) to be sure." }
 
-        foreach ($r in $rows) { $allRows.Add($r) }
-        foreach ($r in $childFindings) { $allRows.Add($r) }
-
+        $submittedAs = if ($submitted.link.scope -and $submitted.link.scope -ne 'existingAccess') { "A sharing link for $(switch ("$($submitted.link.scope)") { 'anonymous' { 'anyone' } 'organization' { 'the organization' } 'users' { 'specific people' } default { $_ } }) ($($submitted.link.type))" }
+        else { 'An address, or a link for people with existing access. It grants nothing by itself.' }
         $reports.Add([pscustomobject]@{
-                Input        = $submittedUrl
-                RewrittenUrl = $rewrittenUrl
+                Input       = $target
+                Name        = $name
                 Item        = $item
-                ItemLabel   = $itemLabel
-                IsFolder    = $isFolder
-                ResolvedVia = $resolvedVia
-                SiteUrl     = $siteWebUrl
-                Rows        = @($rows)
-                Children    = @($childFindings)
-                Ancestors   = @($ancestors)
-                Permissions = $perms
-                Audit       = @()
-                AuditNote   = ''
+                SubmittedAs = $submittedAs
+                Complete    = $complete
+                Rows        = @($rows | Sort-Object @{ Expression = { $riskRank[$_.Risk] }; Descending = $true }, Principal)
+                ChildRows   = @($childRows | Sort-Object Item, @{ Expression = { $riskRank[$_.Risk] }; Descending = $true }, Principal)
+                ChildNote   = $childNote
             })
     }
+    if (-not $reports.Count) { throw 'None of the URLs resolved, so there is nothing to report.' }
+    $all = @($reports | ForEach-Object { $_.Rows + $_.ChildRows } | Sort-Object @{ Expression = { $riskRank[$_.Risk] }; Descending = $true }, Item, Principal)
+    #endregion Resolve and read
 
-    if (-not $reports.Count) { throw 'No links resolved. Nothing to report.' }
+    #region Report
+    $sections = foreach ($report in $reports) {
+        $rows = $report.Rows
+        $live = @($rows | Where-Object { -not $_.Expired })
+        $people = @($live | Where-Object { $_.PrincipalType -in $personTypes } | ForEach-Object Identifier | Select-Object -Unique)
+        $external = @($live | Where-Object { $_.External -and $_.PrincipalType -in $personTypes } | ForEach-Object Identifier | Select-Object -Unique)
+        $links = @($live | Where-Object { $_.Grant -like 'Link:*' } | ForEach-Object PermissionId | Select-Object -Unique)
+        $wide = @($live | Where-Object { $_.PrincipalType -in $audienceTypes })
+        $childItems = @($report.ChildRows | ForEach-Object Item | Select-Object -Unique)
+        $report | Add-Member -NotePropertyName Summary -NotePropertyValue "$($rows.Count) row(s): $($people.Count) people ($($external.Count) external), $($links.Count) working link(s), $($wide.Count) grant(s) to the whole organization or wider"
 
-    # -----------------------------------------------------------------------
-    # Audit log pivot: permissions say who COULD open it, the audit log says who DID.
-    # -----------------------------------------------------------------------
-    if ($IncludeAuditLog) {
-        Write-Host ''
-        Write-Host "Audit log pivot (last $AuditDays days)..." -ForegroundColor Cyan
-        $exoOk = $false
-        if (-not (Get-Module -ListAvailable -Name ExchangeOnlineManagement)) {
-            Write-Warning '  ExchangeOnlineManagement is not installed. Install-Module ExchangeOnlineManagement, then rerun with -IncludeAuditLog.'
-        }
-        else {
-            try {
-                Import-Module ExchangeOnlineManagement -ErrorAction Stop
-                $connected = $false
-                try { $connected = [bool](Get-ConnectionInformation -ErrorAction Stop) } catch { }
-                if (-not $connected) {
-                    $exoConnect = @{ ShowBanner = $false }
-                    if ($AppOnly) {
-                        # Same certificate identity as Graph; the app additionally needs
-                        # Exchange.ManageAsApp plus the View-Only Audit Logs role.
-                        # -Organization requires a DOMAIN, never a tenant GUID, which is why
-                        # the onmicrosoft domain derived from the link host is carried
-                        # separately from the GUID used for Graph.
-                        $exoConnect.AppId = $ClientId
-                        $exoConnect.CertificateThumbprint = $CertificateThumbprint
-                        $exoConnect.Organization = $ExoOrganization
-                        if (-not $ExoOrganization) {
-                            throw ('The audit pivot needs a tenant domain for Connect-ExchangeOnline -Organization, ' +
-                                'and none could be derived from the link host. Pass -TenantId contoso.onmicrosoft.com.')
-                        }
-                    }
-                    # ExchangeOnlineManagement 3.7+ also brokers through WAM and crashes in
-                    # windowless hosts. -DisableWAM is the documented escape hatch and keeps
-                    # this on browser auth, which is the reason no device-code path is
-                    # offered here either.
-                    elseif ((Get-Command Connect-ExchangeOnline).Parameters.ContainsKey('DisableWAM') -and $Host.Name -ne 'ConsoleHost') {
-                        $exoConnect.DisableWAM = $true
-                    }
-                    Write-Host '  Signing in to Exchange Online (audit log search)...'
-                    Connect-ExchangeOnline @exoConnect
-                }
-                $exoOk = $true
-            }
-            catch { Write-Warning "  Exchange Online sign-in failed: $($_.Exception.Message)" }
-        }
-
-        if ($exoOk) {
-            $ops = $SharingOperations
-            if ($IncludeFileAccess) { $ops = $ops + $FileOperations }
-            $start = $now.AddDays(-$AuditDays)
-
-            foreach ($rep in $reports) {
-                # The audit log stores ObjectId as the item URL. Graph returns it percent
-                # encoded, Purview usually stores it decoded, so both forms are supplied.
-                $encoded = "$($rep.Item.webUrl)"
-                $decoded = [uri]::UnescapeDataString($encoded)
-                $objectIds = @($encoded, $decoded) | Select-Object -Unique
-
-                $records = [System.Collections.Generic.List[object]]::new()
-                try {
-                    # ReturnLargeSet returns unsorted data with duplicates and must be paged
-                    # until an empty page, then deduplicated by Identity.
-                    $session = "SharingLinkAccess_$([guid]::NewGuid().ToString('N').Substring(0,12))"
-                    do {
-                        $page = @(Search-UnifiedAuditLog -StartDate $start -EndDate $now `
-                                -ObjectIds $objectIds -Operations $ops `
-                                -SessionId $session -SessionCommand ReturnLargeSet -ResultSize 5000 -ErrorAction Stop)
-                        foreach ($p in $page) { $records.Add($p) }
-                    } while ($page.Count -gt 0 -and $records.Count -lt 50000)
-                }
-                catch {
-                    $rep.AuditNote = "Audit search failed: $($_.Exception.Message)"
-                    Write-Warning "  $($rep.AuditNote)"
-                }
-
-                $clean = @($records | Sort-Object Identity -Unique)
-                $events = foreach ($rec in $clean) {
-                    $data = $null
-                    try { $data = $rec.AuditData | ConvertFrom-Json } catch { }
-                    [pscustomobject]@{
-                        When        = $rec.CreationDate
-                        Operation   = "$($rec.Operations)"
-                        ActingUser  = "$($rec.UserIds)"
-                        TargetUser  = "$($data.TargetUserOrGroupName)"
-                        TargetType  = "$($data.TargetUserOrGroupType)"
-                        ObjectId    = "$($data.ObjectId)"
-                        SharingId   = "$($data.UniqueSharingId)"
-                        LinkType    = "$($data.EventData)"
-                        ClientIp    = "$($data.ClientIP)"
-                    }
-                }
-                $rep.Audit = @($events | Sort-Object { $_.When -as [datetime] })
-                if (-not $rep.AuditNote) {
-                    $rep.AuditNote = "$($rep.Audit.Count) sharing events in the last $AuditDays days."
-                    if (-not $rep.Audit.Count) {
-                        $rep.AuditNote += ' An empty result is not proof nothing happened: unified audit retention is 180 days on E3 and 365 on E5, and events older than the retention window are gone.'
-                    }
-                }
-                Write-Host "  $($rep.ItemLabel): $($rep.Audit.Count) audit events"
-            }
-        }
-    }
-
-    # -----------------------------------------------------------------------
-    # Outputs
-    # -----------------------------------------------------------------------
-    $primary = $reports[0]
-    $safeName = ("$($primary.ItemLabel)" -replace '[^A-Za-z0-9]+', '')
-    if (-not $safeName) { $safeName = 'item' }
-    if ($reports.Count -gt 1) { $safeName = "$safeName-plus$($reports.Count - 1)" }
-    $htmlPath = Join-Path $OutputFolder "SharingLinkAccess_${safeName}_$stamp.html"
-    $csvPath = Join-Path $OutputFolder "SharingLinkAccess_${safeName}_$stamp.csv"
-
-    $RiskRank = @{ 'Critical' = 5; 'High' = 4; 'Medium' = 3; 'Low' = 2; 'Info' = 1 }
-    $ordered = @($allRows | Sort-Object @{ e = { $RiskRank["$($_.Risk)"] }; Descending = $true }, Item, Principal)
-    if ($ordered) { $ordered | Export-Csv -Path $csvPath -NoTypeInformation -Encoding UTF8 }
-
-    $riskColors = @{
-        'Critical' = @{ fg = '#ffffff'; bg = '#b3261e' }
-        'High'     = @{ fg = '#ffffff'; bg = '#b45309' }
-        'Medium'   = @{ fg = '#402c00'; bg = '#fcd34d' }
-        'Low'      = @{ fg = '#1e3a5f'; bg = '#dbeafe' }
-        'Info'     = @{ fg = '#1e3a5f'; bg = '#dbeafe' }
-    }
-
-    function New-AccessRowHtml {
-        param($r)
-        $rc = $riskColors["$($r.Risk)"]
-        if (-not $rc) { $rc = $riskColors['Info'] }
-        $badge = "<span class='badge' style='background:$($rc.bg);color:$($rc.fg)'>$(EscHtml $r.Risk)</span>"
-        $who = "<strong>$(EscHtml $r.Principal)</strong>"
-        if ($r.Identifier -and $r.Identifier -ne $r.Principal) { $who += "<div class='sub'>$(EscHtml $r.Identifier)</div>" }
-        if ($r.ViaGroup) { $who += "<div class='via'>via $(EscHtml $r.ViaGroup)</div>" }
-        $ext = ''
-        if ($r.External) { $ext = "<div class='flags'>External / guest</div>" }
-        $grant = EscHtml $r.Grant
-        if ($r.LinkAudience) { $grant += "<div class='sub'>$(EscHtml $r.LinkAudience)</div>" }
-        $exp = ''
-        if ($r.Expires) { $exp = "<div class='sub'>Expires $(EscHtml $r.Expires)</div>" }
-        $rank = $RiskRank["$($r.Risk)"]
-        if (-not $rank) { $rank = 0 }
-        return ("<tr><td>$who$ext</td><td>$(EscHtml $r.PrincipalType)</td><td>$grant</td>" +
-            "<td>$(EscHtml $r.Access)$exp</td><td data-v='$rank'>$badge</td>" +
-            "<td class='note-cell'>$(EscHtml $r.Notes)</td></tr>`n")
-    }
-
-    $sectionsHtml = ''
-    foreach ($rep in $reports) {
-        $rows = @($rep.Rows | Sort-Object @{ e = { $RiskRank["$($_.Risk)"] }; Descending = $true }, Principal)
-        $people = @($rows | Where-Object { $_.PrincipalType -match 'user' } | Select-Object -ExpandProperty Identifier -Unique)
-        $guests = @($rows | Where-Object { $_.External } | Select-Object -ExpandProperty Identifier -Unique)
-        $links = @($rep.Permissions | Where-Object { $_.link })
-        $anon = @($rows | Where-Object { $_.PrincipalType -eq 'Anonymous' })
-        $broad = @($rows | Where-Object { $_.PrincipalType -in @('Anonymous', 'Organization', 'Everyone', 'Everyone except external users', 'All authenticated users') })
-
-        $rowsHtml = ''
-        foreach ($r in $rows) { $rowsHtml += New-AccessRowHtml $r }
-        if (-not $rowsHtml) { $rowsHtml = "<tr><td colspan='6' class='empty'>No permissions returned.</td></tr>" }
-
-        $childHtml = ''
-        foreach ($r in @($rep.Children)) { $childHtml += New-AccessRowHtml $r }
-
-        $ancestorHtml = ''
-        foreach ($a in @($rep.Ancestors)) {
-            $ancestorHtml += "<li>$(EscHtml $a.Name) <span class='sub'>($($a.Count) permission rows)</span></li>`n"
-        }
-        if (-not $ancestorHtml) { $ancestorHtml = '<li class="sub">Ancestor walk was skipped or returned nothing.</li>' }
-
-        $auditHtml = ''
-        foreach ($e in @($rep.Audit)) {
-            $auditHtml += ("<tr><td>$(EscHtml $e.When)</td><td>$(EscHtml $e.Operation)</td><td>$(EscHtml $e.ActingUser)</td>" +
-                "<td>$(EscHtml $e.TargetUser)</td><td>$(EscHtml $e.TargetType)</td><td class='mono'>$(EscHtml $e.SharingId)</td></tr>`n")
-        }
-        if (-not $auditHtml) {
-            $msg = 'Audit pivot not run. Add -IncludeAuditLog to see who created the link, who was invited, and who redeemed it.'
-            if ($IncludeAuditLog) { $msg = "$($rep.AuditNote)" }
-            $auditHtml = "<tr><td colspan='6' class='empty'>$(EscHtml $msg)</td></tr>"
-        }
-
-        # Dashboard chrome earns its place at report scale, not at lookup scale. A search
-        # box and sortable headers over nine rows are noise, so they only appear once the
-        # table is long enough to need them.
-        $idx = $reports.IndexOf($rep)
-        $needsChrome = $rows.Count -ge 15
-        $tblClass = if ($needsChrome) { 'sortable' } else { '' }
-        $filterHtml = if ($needsChrome) { "<input class=`"tfilter`" data-target=`"tbl$idx`" type=`"search`" placeholder=`"Filter principals...`">" } else { '' }
-
-        $anonBanner = ''
-        if ($anon.Count) {
-            $anonBanner = "<div class='banner crit'><strong>Anonymous link present.</strong> This item is reachable by anyone holding the URL, with no sign-in and no attributable identity in the audit log. Treat the URL itself as the credential.</div>"
-        }
-
-        $sectionsHtml += @"
+        $rowsHtml = if ($rows) { @($rows | ForEach-Object { ConvertTo-RowHtml -Row $_ }) -join "`n" } else { "<tr><td colspan='6' class='empty'>No one but people with existing access.</td></tr>" }
+        # A filter box and sortable headers only help once the table is long.
+        $long = $rows.Count -ge 15
+        $index = $reports.IndexOf($report)
+        $modified = ConvertTo-UtcDate -Value $report.Item.lastModifiedDateTime
+        $childHtml = if (-not $report.Item.folder) { '' }
+        elseif (-not $IncludeChildren) { "<h3>Inside the folder</h3><p class='note'>Not checked. Run with <code>-IncludeChildren</code> to list permissions set on individual items in this folder.</p>" }
+        elseif (-not $report.ChildRows) { "<h3>Inside the folder</h3><p class='note'>$(HtmlEnc $report.ChildNote) None has a permission of its own.</p>" }
+        else { "<h3>Inside the folder: $($childItems.Count) item(s) with permissions of their own</h3><p class='note'>$(HtmlEnc $report.ChildNote)</p><table class='sortable'><thead><tr><th>Item</th><th>Principal</th><th>Type</th><th>Granted by</th><th>Access</th><th>Risk</th><th>Notes</th></tr></thead><tbody>$(@($report.ChildRows | ForEach-Object { ConvertTo-RowHtml -Row $_ -WithItem }) -join "`n")</tbody></table>" }
+        @"
 <section class="card">
-  <h2>$(EscHtml $rep.ItemLabel)</h2>
-  <div class="kv"><span>Submitted</span><code>$(EscHtml $rep.Input)</code></div>
-  $(if ($rep.RewrittenUrl) { "<div class='kv'><span>Resolved as</span><code>$(EscHtml $rep.RewrittenUrl)</code></div>" })
-  <div class="kv"><span>Actual location</span><a href="$(EscHtml $rep.Item.webUrl)" target="_blank">$(EscHtml ([uri]::UnescapeDataString("$($rep.Item.webUrl)")))</a></div>
-  <div class="kv"><span>Type</span>$(if ($rep.IsFolder) { 'Folder' } else { 'File' }) &middot; resolved via $(EscHtml $rep.ResolvedVia) &middot; link not redeemed</div>
-  <div class="kv"><span>Last modified</span>$(EscHtml $rep.Item.lastModifiedDateTime) by $(EscHtml $rep.Item.lastModifiedBy.user.displayName)</div>
-  $anonBanner
+  <h2>$(HtmlEnc $report.Name)</h2>
+  <div class="kv"><span>Submitted</span><code>$(HtmlEnc $report.Input)</code></div>
+  <div class="kv"><span>The URL is</span>$(HtmlEnc $report.SubmittedAs)</div>
+  <div class="kv"><span>Resolves to</span><code>$(HtmlEnc ([uri]::UnescapeDataString("$($report.Item.webUrl)")))</code></div>
+  <div class="kv"><span>Item</span>$(if ($report.Item.folder) { 'Folder' } else { 'File' })$(if ($modified) { ", last modified $($modified.ToLocalTime().ToString('yyyy-MM-dd'))" })$(if ($report.Item.lastModifiedBy.user.displayName) { " by $(HtmlEnc $report.Item.lastModifiedBy.user.displayName)" })</div>
+  $(if (-not $report.Complete) { "<div class='banner warn'><strong>This list may be incomplete.</strong> $(HtmlEnc $signedInAs) is not named as an owner of this item, and Microsoft Graph returns the full permission list only to an owner. Run the script as an app (<code>-ClientId</code>, <code>-CertificateThumbprint</code>) to be sure.</div>" })
   <div class="tiles">
-    <div class="tile"><div class="num">$($rows.Count)</div><div class="lbl">Access rows</div></div>
-    <div class="tile"><div class="num">$($people.Count)</div><div class="lbl">Distinct people</div></div>
-    <div class="tile"><div class="num">$($guests.Count)</div><div class="lbl">External / guest</div></div>
-    <div class="tile"><div class="num">$($links.Count)</div><div class="lbl">Sharing links</div></div>
-    <div class="tile"><div class="num">$($broad.Count)</div><div class="lbl">Broad-audience grants</div></div>
-    <div class="tile"><div class="num">$(@($rep.Children).Count)</div><div class="lbl">Child exceptions</div></div>
+    <div class="tile"><div class="num">$($people.Count)</div><div class="lbl">People named</div></div>
+    <div class="tile"><div class="num">$($external.Count)</div><div class="lbl">External people</div></div>
+    <div class="tile"><div class="num">$($links.Count)</div><div class="lbl">Working links</div></div>
+    <div class="tile"><div class="num">$($wide.Count)</div><div class="lbl">Organization or wider</div></div>
+    <div class="tile"><div class="num">$(@($rows | Where-Object Expired | ForEach-Object PermissionId | Select-Object -Unique).Count)</div><div class="lbl">Expired links</div></div>
   </div>
-
   <h3>Who can reach this</h3>
-  $filterHtml
-  <table class="$tblClass" id="tbl$idx">
+  $(if ($long) { "<input class='tfilter' data-target='tbl$index' type='search' placeholder='Filter...'>" })
+  <table id="tbl$index"$(if ($long) { " class='sortable'" })>
     <thead><tr><th>Principal</th><th>Type</th><th>Granted by</th><th>Access</th><th>Risk</th><th>Notes</th></tr></thead>
     <tbody>
-    $rowsHtml
+$rowsHtml
     </tbody>
   </table>
-
-  <h3>Inheritance</h3>
-  <p class="note">SharePoint document libraries do not return the <code>inheritedFrom</code> property, so inheritance below is <em>inferred</em> by comparing this item's grants against its ancestors' grants. Ancestors checked, nearest first:</p>
-  <ul class="ancestors">$ancestorHtml</ul>
-
-  <h3>Child items with permissions the folder does not have ($(@($rep.Children).Count))</h3>
-  $(if ($childHtml) {
-    "<table class='sortable'><thead><tr><th>Principal</th><th>Type</th><th>Granted by</th><th>Access</th><th>Risk</th><th>Notes</th></tr></thead><tbody>$childHtml</tbody></table>"
-  } elseif ($IncludeChildren) {
-    "<p class='note'>No child item carries a permission that the folder does not already have.</p>"
-  } else {
-    "<p class='note'>Not checked. Add <code>-IncludeChildren</code> to look for broken inheritance beneath this folder.</p>"
-  })
-
-  <h3>Sharing timeline</h3>
-  <table class="sortable">
-    <thead><tr><th>When</th><th>Operation</th><th>Acting user</th><th>Target user</th><th>Target type</th><th>Sharing id</th></tr></thead>
-    <tbody>
-    $auditHtml
-    </tbody>
-  </table>
+  $childHtml
 </section>
 "@
     }
-
-    $ownerBanner = ''
-    if (-not $AppOnly) {
-        $ownerBanner = @"
-<div class="banner warn">
-  <strong>Delegated sign-in: this list may be incomplete.</strong>
-  Microsoft returns the full permission collection only to an owner or co-owner of the item. Every other caller receives
-  <em>only the permissions that apply to them</em>, with no error and no warning, and the <code>shareId</code> and link
-  <code>webUrl</code> fields are withheld entirely. If <code>$(EscHtml $signedInAs)</code> is not an owner or site collection
-  admin of this item, treat these results as a floor, not a complete answer. Rerun with
-  <code>-ClientId</code> and <code>-CertificateThumbprint</code> for an authoritative list.
-</div>
-"@
-    }
-
-    $totalGuests = @($allRows | Where-Object { $_.External } | Select-Object -ExpandProperty Identifier -Unique).Count
-    $totalCritical = @($allRows | Where-Object { $_.Risk -eq 'Critical' }).Count
-
+    $critical = @($all | Where-Object { $_.Risk -eq 'Critical' }).Count
     $html = @"
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Sharing Link Access - $(EscHtml $primary.ItemLabel)</title>
+<title>Sharing link access - $(HtmlEnc $reports[0].Name)</title>
 <style>
   :root { --ink:#1a1f2b; --sub:#5b6474; --line:#e3e7ee; --card:#ffffff; --bg:#f4f6f9; --accent:#1f4e79; }
   * { box-sizing:border-box; }
@@ -1566,85 +696,63 @@ end {
   header h1 { margin:0 0 6px; font-size:22px; font-weight:600; }
   header .meta { color:#c8d6e5; font-size:13px; }
   main { max-width:1500px; margin:0 auto; padding:24px 36px 60px; }
+  code { font-family:Consolas,monospace; background:var(--bg); padding:2px 6px; border-radius:4px; word-break:break-all; font-size:12px; }
   .banner { border-radius:8px; padding:14px 18px; margin:0 0 20px; }
-  .banner.warn { background:#fff7ed; border:1px solid #fdba74; border-left:5px solid #ea580c; }
-  .banner.warn strong { color:#9a3412; }
+  .banner.warn { background:#fff7ed; border:1px solid #fdba74; border-left:5px solid #ea580c; margin-top:14px; }
   .banner.crit { background:#fef2f2; border:1px solid #fca5a5; border-left:5px solid #b3261e; }
-  .banner.crit strong { color:#7f1d1d; }
   .banner.info { background:#eff6ff; border:1px solid #93c5fd; border-left:5px solid #1f4e79; }
   .tiles { display:flex; gap:14px; flex-wrap:wrap; margin:16px 0 24px; }
   .tile { background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:12px 18px; min-width:140px; }
   .tile .num { font-size:24px; font-weight:700; }
   .tile .lbl { color:var(--sub); font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
-  section.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:20px 24px 26px; margin:0 0 26px; }
+  section.card, section.guide { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:20px 24px 26px; margin:0 0 26px; }
   h2 { font-size:18px; margin:0 0 12px; color:var(--accent); }
   h3 { font-size:15px; margin:26px 0 8px; color:var(--accent); }
   .kv { display:flex; gap:12px; margin:4px 0; font-size:13px; align-items:baseline; }
-  .kv span { color:var(--sub); min-width:120px; flex:none; }
-  .kv code { background:var(--bg); padding:2px 6px; border-radius:4px; word-break:break-all; font-size:12px; }
-  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  .kv span { color:var(--sub); min-width:110px; flex:none; }
+  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); }
   th { text-align:left; background:#eef2f7; padding:9px 12px; font-size:12px; text-transform:uppercase; letter-spacing:.03em; color:var(--sub); border-bottom:1px solid var(--line); }
   td { padding:10px 12px; border-bottom:1px solid var(--line); vertical-align:top; }
   tr:last-child td { border-bottom:none; }
   .sub { color:var(--sub); font-size:12px; margin-top:2px; word-break:break-all; }
-  .via { color:#1f4e79; font-size:12px; margin-top:2px; }
+  .via { color:var(--accent); font-size:12px; margin-top:2px; }
   .flags { margin-top:4px; font-size:12px; color:#9a3412; }
+  .tag { display:inline-block; padding:1px 7px; border-radius:4px; font-size:11px; background:#1f4e79; color:#fff; }
   .note-cell { max-width:420px; color:var(--sub); font-size:12px; }
-  .mono { font-family:Consolas,monospace; font-size:11px; word-break:break-all; }
+  .note { color:var(--sub); font-size:13px; margin:8px 0; }
   .empty { text-align:center; color:var(--sub); padding:22px; }
   .badge { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:600; }
-  .note { color:var(--sub); font-size:13px; margin:8px 0; }
-  .ancestors { color:var(--ink); font-size:13px; margin:6px 0 0; }
-  a { color:var(--accent); }
+  .r-critical { background:#b3261e; color:#fff; }
+  .r-high { background:#b45309; color:#fff; }
+  .r-medium { background:#fcd34d; color:#402c00; }
+  .r-low, .r-info { background:#dbeafe; color:#1e3a5f; }
   table.sortable thead th { cursor:pointer; user-select:none; white-space:nowrap; }
   table.sortable thead th:hover { background:#e2e9f2; }
   th.s-asc::after { content:' \25B2'; font-size:9px; }
   th.s-desc::after { content:' \25BC'; font-size:9px; }
-  .tfilter { margin:0 0 8px; padding:7px 12px; border:1px solid var(--line); border-radius:8px; width:300px; font:inherit; font-size:13px; background:var(--card); }
-  section.guide { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:6px 24px 18px; }
+  .tfilter { margin:0 0 8px; padding:7px 12px; border:1px solid var(--line); border-radius:8px; width:300px; font:inherit; font-size:13px; }
   section.guide li { margin:7px 0; }
 </style>
 </head>
 <body>
 <header>
   <h1>Sharing Link Access Report</h1>
-  <div class="meta">$(EscHtml $orgName) &middot; $($reports.Count) link(s) resolved &middot; Generated $($now.ToString('yyyy-MM-dd HH:mm')) &middot; Signed in as $(EscHtml $signedInAs) &middot; Read-only</div>
+  <div class="meta">$(HtmlEnc $TenantId) &middot; $($reports.Count) item(s) &middot; Generated $($now.ToString('yyyy-MM-dd HH:mm')) &middot; Signed in as $(HtmlEnc $signedInAs) &middot; Read-only</div>
 </header>
 <main>
-$ownerBanner
-$(if ($RedeemIfNecessary) { @"
-<div class="banner warn">
-  <strong>Run with -RedeemIfNecessary.</strong> Links were resolved with the
-  <code>Prefer: redeemSharingLinkIfNecessary</code> header, which Microsoft documents as granting access
-  "only guaranteed to be granted for the duration of this request". That wording promises the access is temporary, not that
-  no permission record was written, so <strong>$(EscHtml $signedInAs) may now appear in this item's own access list</strong>.
-  Treat any row naming that account as potentially an artifact of this report rather than pre-existing access. The durable
-  <code>Prefer: redeemSharingLink</code> header was not sent.
+<div class="banner $(if ($critical) { 'crit' } else { 'info' })">
+  $(if ($critical) { "<strong>$critical critical grant(s).</strong> " })Each URL was resolved through Microsoft Graph and was not opened or redeemed, so running this report added no one to any permission list.
 </div>
-"@ } else { @"
-<div class="banner info">
-  <strong>The link was not redeemed.</strong> Every link here was resolved through the Microsoft Graph <code>/shares</code>
-  endpoint with no <code>Prefer</code> header at all, so no account was added to any ACL by running this report.
-  Opening one of these links in a browser instead would have accepted the sharing gesture and placed the operator into the
-  very access list under review.
-</div>
-"@ })
-<div class="banner info">
-  $(if ($totalCritical) { "<strong>$totalCritical critical-risk grant(s)</strong> and <strong>$totalGuests external identit(ies)</strong> were found across the resolved items." } else { "No critical-risk grants were found. $totalGuests external identit(ies) across the resolved items." })
-</div>
-
-$sectionsHtml
-
+$($sections -join "`n")
 <section class="guide">
 <h2>How to read this</h2>
 <ul>
-  <li><strong>Granted by</strong> separates a <em>direct grant</em> (someone was added to the item or inherited it from a parent) from a <em>sharing link</em> (a URL was minted). Only sharing links can be revoked by deleting the link; direct grants survive it.</li>
-  <li><strong>"Specific people" links</strong> store their invitees in Graph's <code>grantedToIdentitiesV2</code> collection, not <code>grantedToV2</code>. Underneath, SharePoint keeps them in hidden groups named <code>SharingLinks.{UniqueId}.{SharingLinkKind}.{ShareId}</code> that never appear in the site's group list, which is why this report and the browser "Manage access" pane can legitimately disagree.</li>
-  <li><strong>Inheritance is inferred, not read.</strong> OneDrive for Business and SharePoint document libraries do not return <code>inheritedFrom</code>. A row marked as also present on an ancestor almost certainly predates the link.</li>
-  <li><strong>Groups.</strong> Entra security and Microsoft 365 groups are expanded to transitive members with <code>-ExpandGroups</code>. SharePoint groups cannot be expanded through Graph at all; those rows carry a link to the site's group membership page.</li>
-  <li><strong>Broad-audience grants</strong> (Anyone, Everyone, Everyone except external users, organization-wide links) matter more than any individual row: they are the ones that turn a folder into a tenant-wide or internet-wide resource.</li>
-  <li><strong>Permissions answer "who could", not "who did."</strong> Only the audit log answers the second question, which is usually the one that matters in an incident. Run with <code>-IncludeAuditLog</code>, and <code>-IncludeFileAccess</code> for actual reads.</li>
-  <li><strong>Absence of audit events is not absence of activity.</strong> Unified audit retention is 180 days on E3 and 365 days on E5. Anything older is gone.</li>
+  <li><strong>Risk</strong> follows the size of the audience, then edit rights. Critical: a working Anyone link, or edit rights for everyone in the tenant. High: view rights for everyone in the tenant, an organization-wide link with edit rights, or an external person with edit rights. Medium: an organization-wide link with view rights, an external person with view rights, or a group with edit rights. Low: a group with view rights, a directory role, or an application. Info: a named member of the tenant, or an expired link.</li>
+  <li>An <strong>organization-wide link</strong> works for any account in the tenant that has the URL. It gets one row for that audience and one for each person Graph lists on the link.</li>
+  <li>An <strong>expired link</strong> stays on the item until someone removes it, and no longer works. Expiry dates are UTC, as in the CSV.</li>
+  <li><strong>Granted by</strong> says whether a permission is a direct grant or comes from a sharing link, and whether it is set on this item or inherited from a folder above it. An inherited permission is removed where it was set.</li>
+  <li>Graph does not list the members of a <strong>SharePoint group</strong>, so each one is a single row. Entra groups are listed with their members when the script runs with <code>-ExpandGroups</code>.</li>
+  <li>This is who <strong>can</strong> open the item. Who did open it is in the audit log.</li>
 </ul>
 </section>
 </main>
@@ -1654,10 +762,7 @@ $sectionsHtml
     var cell = row.cells[idx];
     if (!cell) { return ''; }
     if (cell.hasAttribute('data-v')) { return parseFloat(cell.getAttribute('data-v')); }
-    var t = cell.textContent.trim();
-    var n = parseFloat(t.replace(/[^0-9.\-]/g, ''));
-    if (t !== '' && !isNaN(n) && /^[0-9]/.test(t)) { return n; }
-    return t.toLowerCase();
+    return cell.textContent.trim().toLowerCase();
   }
   document.querySelectorAll('table.sortable thead th').forEach(function (th) {
     th.addEventListener('click', function () {
@@ -1672,18 +777,15 @@ $sectionsHtml
       rows.sort(function (a, b) {
         var va = cellVal(a, idx), vb = cellVal(b, idx);
         if (typeof va === 'number' && typeof vb === 'number') { return dir === 'asc' ? va - vb : vb - va; }
-        va = String(va); vb = String(vb);
-        return dir === 'asc' ? va.localeCompare(vb) : vb.localeCompare(va);
+        return dir === 'asc' ? String(va).localeCompare(String(vb)) : String(vb).localeCompare(String(va));
       });
       rows.forEach(function (r) { tbody.appendChild(r); });
     });
   });
   document.querySelectorAll('input.tfilter').forEach(function (inp) {
     inp.addEventListener('input', function () {
-      var table = document.getElementById(inp.dataset.target);
-      if (!table) { return; }
       var q = inp.value.toLowerCase();
-      Array.prototype.forEach.call(table.tBodies[0].rows, function (r) {
+      Array.prototype.forEach.call(document.getElementById(inp.dataset.target).tBodies[0].rows, function (r) {
         r.style.display = r.textContent.toLowerCase().indexOf(q) === -1 ? 'none' : '';
       });
     });
@@ -1694,76 +796,50 @@ $sectionsHtml
 </html>
 "@
 
-    Set-Content -Path $htmlPath -Value $html -Encoding UTF8
+    $OutputFolder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputFolder)
+    $null = [System.IO.Directory]::CreateDirectory($OutputFolder)
+    $safeName = "$($reports[0].Name)" -replace '[^A-Za-z0-9]+', ''
+    if (-not $safeName) { $safeName = 'item' }
+    if ($reports.Count -gt 1) { $safeName += "-plus$($reports.Count - 1)" }
+    $basePath = Join-Path $OutputFolder "SharingLinkAccess_${safeName}_$($now.ToString('yyyyMMdd_HHmmss'))"
+    [System.IO.File]::WriteAllText("$basePath.html", $html, [System.Text.UTF8Encoding]::new($true))
+    if ($all) {
+        # Windows PowerShell adds a type header unless told not to, and PowerShell 7 warns about that
+        # switch. Each edition also names UTF-8 with the byte-order mark Excel needs differently.
+        $csv = @{ LiteralPath = "$basePath.csv"; Encoding = 'utf8BOM' }
+        if ($PSVersionTable.PSVersion.Major -lt 6) { $csv.Encoding = 'UTF8'; $csv.NoTypeInformation = $true }
+        $all | Export-Csv @csv
+    }
+    #endregion Report
 
-    # The console has to answer the question on its own. The usual case is one link and a
-    # single-digit number of principals, and having to open a browser to read nine rows
-    # would make the report the tool instead of the artifact.
-    $ConsoleRowCap = 40
-    Write-Host ''
-    Write-Host '======================= WHO CAN REACH THIS =======================' -ForegroundColor Cyan
-    foreach ($rep in $reports) {
-        $kind = if ($rep.IsFolder) { 'folder' } else { 'file' }
+    #region Console
+    # The usual case is one link and a handful of principals, so the console answers the question
+    # by itself and the report is the record.
+    foreach ($report in $reports) {
         Write-Host ''
-        Write-Host ("{0}  ({1})" -f $rep.ItemLabel, $kind) -ForegroundColor White
-        Write-Host ("  {0}" -f [uri]::UnescapeDataString("$($rep.Item.webUrl)")) -ForegroundColor Gray
-
-        $shown = @($rep.Rows | Sort-Object @{ e = { $RiskRank["$($_.Risk)"] }; Descending = $true }, Principal)
-        $props = @('Risk', 'Access', 'Principal', 'PrincipalType', 'Grant')
-        if (@($shown | Where-Object { $_.ViaGroup }).Count) { $props += 'ViaGroup' }
-        $overflow = 0
-        if ($shown.Count -gt $ConsoleRowCap) {
-            $overflow = $shown.Count - $ConsoleRowCap
-            $shown = @($shown | Select-Object -First $ConsoleRowCap)
+        Write-Host "$($report.Name): who can reach this" -ForegroundColor Cyan
+        Write-Host "  The URL is: $($report.SubmittedAs)"
+        # An expired link would otherwise read as live access in a table that has no expiry column.
+        $columns = @('Risk', @{ Name = 'Access'; Expression = { "$($_.Access)$(if ($_.Expired) { ' (expired)' })" } }, 'Principal', 'PrincipalType', 'Grant')
+        if ($report.Rows | Where-Object ViaGroup) { $columns += 'ViaGroup' }
+        if ($report.Rows) {
+            $table = ($report.Rows | Select-Object -First 40 | Format-Table -Property $columns -AutoSize | Out-String -Width 220).Trim()
+            foreach ($line in $table -split "`r?`n") { Write-Host "  $line" }
+            if ($report.Rows.Count -gt 40) { Write-Host "  ... and $($report.Rows.Count - 40) more row(s) in the report." }
         }
-        if ($shown.Count) {
-            $table = ($shown | Select-Object $props | Format-Table -AutoSize | Out-String -Width 240).Trim("`r", "`n")
-            foreach ($line in ($table -split "`r?`n")) { Write-Host "  $line" }
-        }
-        else { Write-Host '  (no permissions returned)' -ForegroundColor Yellow }
-        if ($overflow) { Write-Host "  ... and $overflow more row(s); see the HTML report." -ForegroundColor Gray }
-
-        $extCount = @($rep.Rows | Where-Object { $_.External } | Select-Object -ExpandProperty Identifier -Unique).Count
-        $linkCount = @($rep.Permissions | Where-Object { $_.link }).Count
-        Write-Host ("  {0} access row(s), {1} external identit(ies), {2} sharing link(s)" -f @($rep.Rows).Count, $extCount, $linkCount)
-        if (@($rep.Children).Count) { Write-Host "  $(@($rep.Children).Count) child item(s) carry permissions the folder does not." -ForegroundColor Yellow }
-        if ($rep.AuditNote) { Write-Host "  $($rep.AuditNote)" -ForegroundColor Gray }
+        Write-Host "  $($report.Summary)"
+        if ($report.ChildNote) { Write-Host "  $($report.ChildNote) Items with permissions of their own: $(@($report.ChildRows | ForEach-Object Item | Select-Object -Unique).Count)." }
     }
-
     Write-Host ''
-    if ($totalCritical) { Write-Host "Critical-risk grants: $totalCritical" -ForegroundColor Red }
-    if (-not $AppOnly) { Write-Host 'Delegated run: complete only if this account owns the item. See the report banner.' -ForegroundColor Yellow }
-    Write-Host "Report: $htmlPath"
-    if ($ordered) { Write-Host "CSV:    $csvPath" }
+    Write-Host "Report saved to: $basePath.html" -ForegroundColor Green
+    if ($all) { Write-Host "Rows saved to:   $basePath.csv" -ForegroundColor Green }
 
-    # Out-GridView sorts and filters for free, which is the fastest way to work a large or
-    # batched result. It is Windows-only, so the guard-and-fall-back idiom matches
-    # Get-TeamsChatMessages rather than assuming the cmdlet exists.
     if ($GridView) {
-        $gridProps = 'Risk', 'Access', 'Principal', 'Identifier', 'PrincipalType', 'Grant',
-                     'LinkAudience', 'ViaGroup', 'External', 'Expires', 'Item', 'Notes'
-        $gridTitle = "Sharing link access - $($primary.ItemLabel) ($($ordered.Count) rows)"
-        if ($reports.Count -gt 1) { $gridTitle = "Sharing link access - $($reports.Count) links, $($ordered.Count) rows" }
-        if (Get-Command Out-GridView -ErrorAction SilentlyContinue) {
-            $ordered | Select-Object $gridProps | Out-GridView -Title $gridTitle
-        }
-        else {
-            Write-Host 'Out-GridView is unavailable on this host; showing a console table instead.' -ForegroundColor Yellow
-            $ordered | Select-Object $gridProps | Format-Table -Wrap
-        }
-
-        # The timeline answers "who did", which the permission rows cannot. It gets its own
-        # grid rather than being wedged into the same one: different shape, different question.
-        $auditRows = @($reports | ForEach-Object { $_.Audit })
-        if ($auditRows.Count) {
-            if (Get-Command Out-GridView -ErrorAction SilentlyContinue) {
-                $auditRows | Out-GridView -Title "Sharing timeline - $($auditRows.Count) events, last $AuditDays days"
-            }
-            else { $auditRows | Format-Table -Wrap }
-        }
+        if (Get-Command Out-GridView -ErrorAction SilentlyContinue) { $all | Out-GridView -Title "Sharing link access: $($all.Count) row(s) across $($reports.Count) item(s)" }
+        else { Write-Warning 'Out-GridView is not available on this platform.' }
     }
+    if (-not $NoOpen) { Invoke-Item -LiteralPath "$basePath.html" }
+    #endregion Console
 
-    if (-not $NoOpen) { Start-Process $htmlPath }
-
-    $ordered
+    $all
 }
