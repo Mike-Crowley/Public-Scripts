@@ -478,7 +478,7 @@ begin {
         $from = if (-not $Row.Inherited) { 'Set on this item' } elseif ($Row.InheritedFrom) { "Inherited from $($Row.InheritedFrom)" } else { 'Inherited from the site or library' }
         $grant += "<div class='sub'>$(HtmlEnc $from)</div>"
         $access = HtmlEnc $Row.Access
-        if ($Row.Expires) { $access += "<div class='sub'>$(if ($Row.Expired) { 'Expired' } else { 'Expires' }) $($Row.Expires.Substring(0, 10))</div>" }
+        if ($Row.Expires) { $access += "<div class='sub when'>$(if ($Row.Expired) { 'Expired' } else { 'Expires' }) $($Row.Expires.Substring(0, 10))</div>" }
         $item = if ($WithItem) { "<td>$(HtmlEnc $Row.Item)</td>" } else { '' }
         "<tr>$item<td>$who</td><td>$(HtmlEnc $Row.PrincipalType)</td><td>$grant</td><td>$access</td><td data-v='$($riskRank[$Row.Risk])'><span class='badge r-$($Row.Risk.ToLower())'>$($Row.Risk)</span></td><td class='note-cell'>$(HtmlEnc $Row.Notes)</td></tr>"
     }
@@ -715,6 +715,7 @@ $rowsHtml
   td { padding:10px 12px; border-bottom:1px solid var(--line); vertical-align:top; }
   tr:last-child td { border-bottom:none; }
   .sub { color:var(--sub); font-size:12px; margin-top:2px; word-break:break-all; }
+  .when { white-space:nowrap; }
   .via { color:var(--accent); font-size:12px; margin-top:2px; }
   .flags { margin-top:4px; font-size:12px; color:#9a3412; }
   .tag { display:inline-block; padding:1px 7px; border-radius:4px; font-size:11px; background:#1f4e79; color:#fff; }
